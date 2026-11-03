@@ -2012,8 +2012,15 @@ class HRTFGainLayerMLPReg(Layer):
                  num_sources=2, hrtf_regularization=None, az_samples=36,
                  freq_centers=None, generic_hrtf_params=None, generic_hrtf_table=None,
                  reg_config=None,  # Ignored - for backwards compatibility with saved models
+                 output_layout='interleaved',  # [AGENT EDIT | agent: claude | user: wingertj | reason: ear layout, see below | date: 2026-11-02]
                  **kwargs):
         require_shape(self, kwargs, minimum_ndim=2)  # (freq_bins, ears)
+
+        # [AGENT EDIT START | agent: claude | user: wingertj | reason: ear layout of the MLP output, read by the regularizers and the prior; 'blocked' = [L f0..fN | R f0..fN] per source, as ApplyHRTFGainLayer reads it; 'interleaved' = [f0 L, f0 R, ...], the default and the layout of models saved before 2026-11-02 | date: 2026-11-02]
+        if output_layout not in ('interleaved', 'blocked'):
+            raise ValueError(f"output_layout must be 'interleaved' or 'blocked', got {output_layout!r}")
+        self.output_layout = output_layout
+        # [AGENT EDIT END]
 
         # The TF implementation hard-codes exactly 3 hidden layers (w1→w2→w3→output).
         # Unit sizes per layer are flexible, but the count must be 3.
@@ -2241,6 +2248,7 @@ class HRTFGainLayerMLPReg(Layer):
         az_samples = self.az_samples
         freq_centers = self.freq_centers
         generic_hrtf_table = self.generic_hrtf_table  # Pre-computed generic HRTF for prior regularization
+        output_layout = self.output_layout  # [AGENT EDIT | agent: claude | user: wingertj | reason: ear layout read by the regularizers | date: 2026-11-02]
 
         # Keras 3 removed Layer.add_metric(); metrics must instead be created
         # as persistent trackers during build()/__init__() and updated via
@@ -2331,7 +2339,13 @@ class HRTFGainLayerMLPReg(Layer):
                 hrtf_flat = tf.matmul(h3, self.w4) + self.b4  # (az_samples, freq_bins*ears)
 
                 # Reshape to (az_samples, freq_bins, ears)
-                hrtf_table = tf.reshape(hrtf_flat, [az_samples, freq_bins, ears])
+                # [AGENT EDIT START | agent: claude | user: wingertj | reason: ear layout of the MLP output, read by the regularizers and the prior; 'blocked' = [L f0..fN | R f0..fN] per source, as ApplyHRTFGainLayer reads it; 'interleaved' = [f0 L, f0 R, ...], the default and the layout of models saved before 2026-11-02 | date: 2026-11-02]
+                if output_layout == 'blocked':
+                    hrtf_table = tf.transpose(
+                        tf.reshape(hrtf_flat, [az_samples, ears, freq_bins]), [0, 2, 1])
+                else:
+                    hrtf_table = tf.reshape(hrtf_flat, [az_samples, freq_bins, ears])
+                # [AGENT EDIT END]
 
                 # Precompute front/back indices from sampled angles
                 front_idx = tf.argmin(tf.abs(az_rad))
