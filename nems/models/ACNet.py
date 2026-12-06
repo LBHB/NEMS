@@ -364,14 +364,14 @@ def load_acnet_v1_weights(model, npz_path):
 # own stored metadata (see export_weights_dict in ACNet_v1/data/
 # _acnet_weight_export.py) rather than duplicated here, so a 4th version
 # can't silently drift from what its checkpoint actually is.
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: ship the released weight npz files inside the package (nems/models/acnet_weights/, byte-identical copies of Satya's ACNet_v1/weights/*_nems.npz) so load_acnet works off the lab filesystem, eg on ARC | date: 2026-12-06]
+_WEIGHTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'acnet_weights')
 _RELEASED_WEIGHTS = {
-    'v1.0': '/auto/users/satya/code/projects_getting_started/ACNet_v1/'
-            'weights/acnet_v1_weights_nems.npz',
-    'v2.0': '/auto/users/satya/code/projects_getting_started/ACNet_v1/'
-            'weights/acnet_v2_0_weights_nems.npz',
-    'v2.1': '/auto/users/satya/code/projects_getting_started/ACNet_v1/'
-            'weights/acnet_v2_1_weights_nems.npz',
+    'v1.0': os.path.join(_WEIGHTS_DIR, 'acnet_v1_weights_nems.npz'),
+    'v2.0': os.path.join(_WEIGHTS_DIR, 'acnet_v2_0_weights_nems.npz'),
+    'v2.1': os.path.join(_WEIGHTS_DIR, 'acnet_v2_1_weights_nems.npz'),
     }
+# [AGENT EDIT END]
 
 # Architecture/front-end kwargs that come from the checkpoint's own stored
 # metadata, not from the caller -- see the TypeError below.

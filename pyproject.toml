@@ -36,3 +36,8 @@ Homepage = "https://github.com/LBHB/NEMS"
 
 [tool.setuptools.packages.find]
 exclude = ["tutorials*", "tests*"]
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: ship ACNet released weights with the package | date: 2026-12-06]
+[tool.setuptools.package-data]
+"nems.models" = ["acnet_weights/*.npz"]
+# [AGENT EDIT END]
