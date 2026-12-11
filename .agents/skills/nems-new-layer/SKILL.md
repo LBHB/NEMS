@@ -1,3 +1,9 @@
+---
+name: nems-new-layer
+description: Contracts and conventions for writing a new NEMS Layer subclass - __init__ / require_shape ordering, initial_parameters returning Phi/Parameter, evaluate, the @layer keyword registration, and the TensorFlow counterpart (as_tensorflow_layer / NemsKerasLayer). Use when creating, modifying or debugging a Layer in nems/layers/, or adding a new model keyword.
+---
+<!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: moved from .claude/commands/layer.md (was the /layer slash command) | date: 2026-12-02] -->
+
 # NEMS Layer Development Guide
 
 You are helping develop a new `Layer` subclass for the NEMS library. Read the

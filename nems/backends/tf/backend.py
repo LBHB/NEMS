@@ -849,7 +849,12 @@ class TensorFlowBackend(Backend):
                 z = tf.gather(z[-1][0, -1, :], indices=out_channel, axis=0)
             else:
                 z = tf.gather(z[0, -1, :], indices=out_channel, axis=0)
-            res = g.jacobian(z, tensor)
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: CPU FIR banks (tf.map_fn) break the vectorized jacobian; fall back to the loop version | date: 2026-12-05]
+            try:
+                res = g.jacobian(z, tensor)
+            except ValueError:
+                res = g.jacobian(z, tensor, experimental_use_pfor=False)
+            # [AGENT EDIT END]
 
         return res
 

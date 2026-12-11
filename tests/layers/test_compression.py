@@ -71,3 +71,23 @@ class TestEvaluate:
     def test_no_parameters(self, spectrogram):
         pc = PowerCompress(mode='log10x')
         assert list(pc.parameters.keys()) == []
+
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: regression test for NaN input gradient of sqrt PowerCompress at 0 | date: 2026-12-06]
+@pytest.mark.parametrize('mode', ['sqrt', 'log10x', None])
+def test_tf_forward_and_input_gradient_finite_at_zero(mode):
+    tf = pytest.importorskip('tensorflow')
+    pc = PowerCompress(mode=mode)
+    x = np.array([[0.0, 0.25, 4.0, 0.0]], dtype=np.float32)
+    tfl = pc.as_tensorflow_layer(input_shape=x.shape)
+    xt = tf.constant(x)
+    with tf.GradientTape() as tape:
+        tape.watch(xt)
+        y = tfl(xt)
+    grad = tape.gradient(y, xt).numpy()
+    np.testing.assert_allclose(y.numpy(), pc.evaluate(x), rtol=1e-6)
+    assert np.all(np.isfinite(grad))
+    if mode == 'sqrt':
+        np.testing.assert_allclose(grad[0, [1, 2]], 0.5 / np.sqrt(x[0, [1, 2]]), rtol=1e-6)
+        assert np.all(grad[0, [0, 3]] == 0)
+# [AGENT EDIT END]

@@ -157,7 +157,15 @@ class PowerCompress(Layer):
                 if mode is None:
                     return inputs
                 elif mode == 'sqrt':
-                    return tf.sqrt(tf.abs(inputs))
+                    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: NaN input gradient at exactly-zero (silent) gtgram bins broke dSTRFs/dPCs of ACNet v2.x | date: 2026-12-06]
+                    # tf.sqrt(tf.abs(x)) has gradient inf * sign(0) = inf * 0 = NaN at x == 0. Same forward
+                    # output; gradient set to 0 at x == 0 (the sign(0) = 0 convention abs already uses),
+                    # finite 0.5 * sign(x) / sqrt(|x|) elsewhere. Double tf.where so the untaken branch
+                    # never sees sqrt(0). Weight gradients (training) never passed through this, unaffected.
+                    a = tf.abs(inputs)
+                    nz = a > 0
+                    return tf.where(nz, tf.sqrt(tf.where(nz, a, tf.ones_like(a))), tf.zeros_like(a))
+                    # [AGENT EDIT END]
                 else:
                     c_gain, c_factor = 0.5, 10
                     return c_gain * tf.math.log(1 + c_factor * inputs)
