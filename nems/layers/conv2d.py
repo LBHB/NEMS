@@ -659,6 +659,8 @@ class Conv2d(Layer):
         max : Use MAX pooling (pool_type='MAX').
         cat : Use CAT pooling (pool_type='CAT'): flatten (freq, filters) to one
               channel axis, for a WeightChannels readout.
+        l2:X : L2 penalty 10^-X on the kernel (also l1:X, l1l2:X:Y), applied by
+               the TF backend.
         (no pooling option) : filters are AVERAGED into one channel.
         s{XY} : Stride as two digits, e.g. 's12' sets stride=[1,1,2,1].
 
@@ -680,6 +682,10 @@ class Conv2d(Layer):
             # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: expose CAT pooling (flatten filters x freq for a readout layer) | date: 2026-12-17]
             elif op.lower() == 'cat':
                 kwargs['pool_type'] = 'CAT'
+            # [AGENT EDIT END]
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: kernel regularizer option (l2:X, l1:X, l1l2:X:Y), as for wc/fir | date: 2026-12-17]
+            elif op.startswith('l2') or op.startswith('l1'):
+                kwargs['regularizer'] = op
             # [AGENT EDIT END]
             elif op.startswith('s'):
                 kwargs['stride'] = [1, int(op[1]), int(op[2]), 1]
