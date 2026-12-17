@@ -426,6 +426,11 @@ def plot_model(model, input, target=None, target_name=None, n=None,
                 if len(layer.coefficients.shape)==2:
                     pax.imshow(layer.coefficients, aspect='auto', interpolation='none', origin='lower', cmap='bwr', vmin=-mm, vmax=mm)
                     #pax.plot(layer.coefficients, lw=0.5)
+                # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: conv2d has 4-D coefficients (time, freq, in, out); flatten all but axis 0 | date: 2026-12-17]
+                elif layer.coefficients.ndim > 3:
+                    c = layer.coefficients.reshape(layer.coefficients.shape[0], -1)
+                    pax.imshow(c, aspect='auto', interpolation='none', origin='lower', cmap='bwr', vmin=-mm, vmax=mm)
+                # [AGENT EDIT END]
                 else:
                     pax.imshow(layer.coefficients[:,0,:], aspect='auto', interpolation='none', origin='lower', cmap='bwr', vmin=-mm, vmax=mm)
                 compact_label(pax, f'coefficients')
