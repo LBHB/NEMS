@@ -992,9 +992,18 @@ def strf_to_components(strf, binaural=False):
         return ucf[:,0],vcf[0,:]
 
 
-def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01):
+def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01, threshold=None):
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: optional noise floor: zero coefficients with |w| < threshold * RMS(strf) before measuring tuning | date: 2026-12-12]
+    """threshold: None (default, no change) or a multiple of the RMS of all STRF coefficients; coefficients
+    with smaller absolute value are set to 0 before smoothing and measuring tuning."""
     if binaural:
         return get_binaural_strf_tuning(strf, f_min=f_min, f_max=f_max, timestep=timestep)
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: spectral / temporal modulation tuning (wf, wt) from the peak of the modulation power spectrum, measured on the unthresholded STRF | date: 2026-12-14]
+    mps_res = strf_mps_peak(strf, f_min=f_min, f_max=f_max, timestep=timestep)
+    # [AGENT EDIT END]
+    if threshold is not None:
+        strf = np.where(np.abs(strf) < threshold * np.sqrt(np.mean(strf ** 2)), 0, strf)
+    # [AGENT EDIT END]
     # figure out some tuning properties
     maxoct = int(np.log2(f_max/f_min))
 
@@ -1061,8 +1070,30 @@ def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01)
     res['stepsize'] = stepsize
     res['fcurve'] = fcurve
     res['tcurve'] = tcurve
+    res.update(mps_res)   # [AGENT EDIT 2026-12-14] wf (cyc/oct), wt (Hz): MPS peak of the unthresholded STRF
 
     return res
+
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: MPS-peak modulation tuning for get_strf_tuning (MPS as nems_lbhb pred_code dpc_mps.py) | date: 2026-12-14]
+def strf_mps_peak(strf, f_min=200, f_max=20000, timestep=0.01, npad=128):
+    """Spectral (wf, cycles/octave) and temporal (wt, Hz) modulation at the peak of the STRF's modulation
+    power spectrum, MPS = |fft2(strf / std(strf))|, zero-padded to npad x npad so the peak can fall between the
+    native bins (1/octaves x 1/duration). Searched over wt >= 0 (the MPS of a real filter is point-symmetric);
+    wf is returned as |spectral modulation|, and wf_signed keeps the sign (sweep direction).
+    The DC bin is included, so a single-blob filter peaks at or near (0, 0)."""
+    nf = strf.shape[0]
+    noct = np.log2(f_max / f_min)
+    s = np.std(strf)
+    if not np.isfinite(s) or s == 0:
+        return {'wf': np.nan, 'wt': np.nan, 'wf_signed': np.nan}
+    M = np.fft.fftshift(np.abs(np.fft.fft2(strf / s, s=(npad, npad))))
+    sm = np.fft.fftshift(np.fft.fftfreq(npad, d=noct / nf))
+    tm = np.fft.fftshift(np.fft.fftfreq(npad, d=timestep))
+    half = tm >= 0
+    i, j = np.unravel_index(np.argmax(M[:, half]), M[:, half].shape)
+    return {'wf': float(abs(sm[i])), 'wt': float(tm[half][j]), 'wf_signed': float(sm[i])}
+# [AGENT EDIT END]
 
 def get_binaural_strf_tuning(strf, primary_ear=0, **kwargs):
 
