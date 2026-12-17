@@ -140,3 +140,6 @@ nems/tools/demo_data/saved_models/*
 !nems/tools/demo_data/saved_models/.gitkeep
 
 .vscode/
+
+# personal Claude Code settings
+.claude/settings.local.json
