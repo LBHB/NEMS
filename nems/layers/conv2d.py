@@ -102,6 +102,12 @@ class Conv2d(Layer):
     def evaluate(self, input):
         '''
         '''
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: Model.evaluate passes unbatched (T, F, C) samples; with 4-D coefficients a 3-D input is one multi-channel sample, not a batch of single-channel ones | date: 2026-12-17]
+        unbatched = (input.ndim == 2) or (input.ndim == 3 and self.coefficients.ndim == 4
+                                           and self.coefficients.shape[2] > 1)
+        if unbatched and input.ndim == 3:
+            input = input[np.newaxis, ...]
+        # [AGENT EDIT END]
         filter_array = self.shape_filter(self.coefficients)
         input_array, filter_array = self.shape_input(input, filter_array)
         pad_indices = [0, input_array.shape[1], 0, input_array.shape[2]]
@@ -117,7 +123,7 @@ class Conv2d(Layer):
         #print(input_array.shape, trimmed_array.shape, pooled_array.shape)
 
         # shape output-- remove dimensions that were added by shape_input()
-        if input.ndim == 2:
+        if unbatched:  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: was input.ndim == 2; see unbatched above | date: 2026-12-17]
             return pooled_array[0, ::self.stride[1], ::self.stride[2]]  # input channel axis
         else:
             return pooled_array[:,::self.stride[1],::self.stride[2]]
@@ -182,27 +188,28 @@ class Conv2d(Layer):
             A 4 dimensional array of format (height*width*in_channels*filters)
 
         '''
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: standard multi-channel conv (sum over input channels) so numpy matches tf.nn.conv2d; old code did per-channel (depthwise) or used only channel 0 | date: 2026-12-17]
+        n_in = input_array.shape[3]
+        n_filt = filter_array.shape[3]
+        if filter_array.shape[2] == 1 and n_in > 1:
+            # filter shared across input channels (same as the TF broadcast)
+            filter_array = np.broadcast_to(filter_array, filter_array.shape[:2] + (n_in, n_filt))
+        assert filter_array.shape[2] == n_in, \
+            f"conv2d: input channels {n_in} != filter input channels {filter_array.shape[2]}"
         input_convolutions = []
         for batchidx in range(input_array.shape[0]):
-            if (input_array.shape[3] > 1) & (filter_array.shape[3] > 1):
-                assert input_array.shape[3]==filter_array.shape[3]
-                input_convolutionsb = [scipy.signal.convolve2d(input_array[batchidx, :, :, idx],
-                                                               filter_array[:, :, 0, idx], mode='valid')[np.newaxis,..., np.newaxis]
-                                       for idx in range(filter_array.shape[-1])]
-            elif (input_array.shape[3] > 1):
-                input_convolutionsb = [scipy.signal.convolve2d(input_array[batchidx, :, :, idx],
-                                                               filter_array[:, :, 0, 0], mode='valid')[
-                                           np.newaxis, ..., np.newaxis]
-                                       for idx in range(filter_array.shape[-1])]
-            else:
-                input_convolutionsb = [scipy.signal.convolve2d(input_array[batchidx, :, :, 0],
-                                                               filter_array[:, :, 0, idx], mode='valid')[np.newaxis,..., np.newaxis]
-                                       for idx in range(filter_array.shape[-1])]
-
-            input_convolutions.append(np.stack(input_convolutionsb, axis=-1))
-        input_convolutions=np.concatenate(input_convolutions, axis=0)
+            outb = []
+            for fidx in range(n_filt):
+                acc = 0
+                for cidx in range(n_in):
+                    acc = acc + scipy.signal.convolve2d(input_array[batchidx, :, :, cidx],
+                                                        filter_array[:, :, cidx, fidx], mode='valid')
+                outb.append(acc[np.newaxis, ..., np.newaxis])
+            input_convolutions.append(np.stack(outb, axis=-1))
+        input_convolutions = np.concatenate(input_convolutions, axis=0)
 
         return input_convolutions
+        # [AGENT EDIT END]
     
     def pool(self, input_array):
         '''
@@ -645,6 +652,9 @@ class Conv2d(Layer):
             (time, input channels a.k.a. rank, ..., output channels).
         stack : Use STACK pooling (pool_type='STACK').
         max : Use MAX pooling (pool_type='MAX').
+        cat : Use CAT pooling (pool_type='CAT'): flatten (freq, filters) to one
+              channel axis, for a WeightChannels readout.
+        (no pooling option) : filters are AVERAGED into one channel.
         s{XY} : Stride as two digits, e.g. 's12' sets stride=[1,1,2,1].
 
         See also
@@ -662,6 +672,10 @@ class Conv2d(Layer):
                 kwargs['pool_type'] = 'STACK'
             elif op.lower() == 'max':
                 kwargs['pool_type'] = 'MAX'
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: expose CAT pooling (flatten filters x freq for a readout layer) | date: 2026-12-17]
+            elif op.lower() == 'cat':
+                kwargs['pool_type'] = 'CAT'
+            # [AGENT EDIT END]
             elif op.startswith('s'):
                 kwargs['stride'] = [1, int(op[1]), int(op[2]), 1]
 
