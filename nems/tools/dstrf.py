@@ -4,6 +4,7 @@ Functions for computing and analyzing dSTRFs from NEMS model fits
 
 import numpy as np
 import logging
+import warnings
 
 log = logging.getLogger(__name__)
 
@@ -47,17 +48,38 @@ def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=F
         for c in range(channel_count):
             features = np.reshape(input_dstrf[c, :, :, :], (input_dstrf.shape[1], s[2] * s[3]))
             feature_count0 = features.shape[0]
-            
-            if snr_threshold is not None:
-                mean_features = features.mean(axis=0, keepdims=True)
-                noise = np.std(features - mean_features, axis=1) / np.std(mean_features)
 
-                fit_features = features[(noise <= snr_threshold), :]
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: degenerate units (all-zero / NaN dSTRFs, or zero variance) get NaN dPCs instead of crashing PCA | date: 2026-12-17]
+            finite_rows = np.all(np.isfinite(features), axis=1)
+            if snr_threshold is not None:
+                with np.errstate(invalid='ignore', divide='ignore'), warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    mean_features = features[finite_rows].mean(axis=0, keepdims=True)
+                    noise = np.std(features - mean_features, axis=1) / np.std(mean_features)
+                keep = finite_rows & (noise <= snr_threshold)
+                fit_features = features[keep, :]
                 feature_count = fit_features.shape[0]
                 log.info(f"{c}: Computing dPCs with {feature_count}/{feature_count0} dSTRFs")
             else:
-                fit_features = features
+                fit_features = features[finite_rows, :]
                 feature_count = fit_features.shape[0]
+
+            total_var = fit_features.var(axis=0).sum() if feature_count > 1 else 0.0
+            # relative test: identical dSTRFs leave round-off variance (~1e-32), not exactly 0
+            energy = (fit_features ** 2).mean(axis=0).sum() if feature_count > 0 else 0.0
+            if (feature_count < max(pc_count, 2)) or not np.isfinite(total_var) or \
+                    (total_var <= 1e-10 * energy) or (energy <= 0):
+                log.warning(f"{c}: degenerate dSTRFs ({feature_count}/{feature_count0} usable, "
+                            f"total variance {total_var:.3g}); dPCs set to NaN")
+                with np.errstate(invalid='ignore'), warnings.catch_warnings():
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    dmean[c] = np.reshape(features[finite_rows].mean(axis=0) if finite_rows.any()
+                                          else np.full(s[2] * s[3], np.nan), [s[2], s[3]])
+                pcs[c] = np.nan
+                pc_mag[:, c] = np.nan
+                projection[c] = np.nan
+                continue
+            # [AGENT EDIT END]
 
             if first_lin:
                 m = fit_features.mean(axis=0, keepdims=True)
@@ -96,7 +118,10 @@ def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=F
                 if method == 'pca':
                     p = PCA(n_components=pc_count)
                     p = p.fit(fit_features)
-                    transformed_pca = p.transform(features)
+                    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: non-finite dSTRF rows get NaN projections | date: 2026-12-17]
+                    transformed_pca = np.full((features.shape[0], pc_count), np.nan)
+                    transformed_pca[finite_rows] = p.transform(features[finite_rows])
+                    # [AGENT EDIT END]
                     components = p.components_
                     if norm_mag:
                         variance = np.sqrt(p.explained_variance_ratio_)
