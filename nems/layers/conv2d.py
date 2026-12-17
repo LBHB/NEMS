@@ -82,18 +82,23 @@ class Conv2d(Layer):
         ----------------
         coefficients : ndarray
             Shape matches `FIR.shape`.
-            Prior:  Normal(mean=0, sd=1/size)
+            Prior:  Normal(mean=fixed-seed draw, sd=sqrt(2/fan_in))
             Bounds: (-np.inf, np.inf)
 
         Returns
         -------
         nems.layers.base.Phi
         '''
-        mean = np.full(shape=self.shape, fill_value=0.0)
-        sd = np.full(shape=self.shape, fill_value=1/np.prod(self.shape))
-        if mean.shape[0] > 2:
-            mean[1, :] = 2/np.prod(self.shape)
-            mean[2, :] = -1/np.prod(self.shape)
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: He (fan-in) init; old sd=1/prod(shape) shrank activations ~100x per layer, so stacked conv2d fits stalled at a constant prediction | date: 2026-12-17]
+        # fan_in = time x freq x input channels. The prior mean is a fixed-seed
+        # draw at the same scale, so mean-initialized fits (first lite init) are
+        # reproducible and channels start different (symmetry breaking).
+        n_in = self.shape[2] if len(self.shape) == 4 else 1
+        fan_in = self.shape[0] * self.shape[1] * n_in
+        sd_he = np.sqrt(2.0 / fan_in)
+        mean = np.random.default_rng(0).normal(0.0, sd_he, size=self.shape)
+        sd = np.full(shape=self.shape, fill_value=sd_he)
+        # [AGENT EDIT END]
         prior = Normal(mean, sd)
         coefficients = Parameter(name='coefficients', shape=self.shape,
                                  prior=prior)
