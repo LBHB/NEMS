@@ -11,7 +11,8 @@ from nems.distributions import Normal, HalfNormal, Uniform
 class ShortTermPlasticity(Layer):
 
     def __init__(self, quick_eval=True, fs=100.0, crosstalk=0, dep_only=False,
-                 chunksize=20, x0=None, reset_signal=None, pad_onsets=100, **kwargs):
+                 chunksize=20, x0=None, reset_signal=None, pad_onsets=100,
+                 u_max=0.2, **kwargs):
         """
         Simulate effect of short-term plasticity on neural transmission,
         using the Tsodyks-Markram model
@@ -47,6 +48,10 @@ class ShortTermPlasticity(Layer):
             pad out pretrial with first value to allow STP to reach stable
             baseline at trial onset. Deals with data where pre-trial activation
             can be >0 instead of a traditional no-depression initial state
+        u_max : float; default=0.2.
+            Upper bound on u (fraction released per bin) when quick_eval or
+            dep_only. Keyword option `u{N}`, with `d` for a decimal point
+            (eg `stp.1x120.u1` -> 1.0, `u0d5` -> 0.5).
 
         """
 
@@ -59,6 +64,9 @@ class ShortTermPlasticity(Layer):
         self.x0 = x0
         self.reset_signal = reset_signal
         self.pad_onsets = pad_onsets
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: configurable u upper bound (many channels hit the 0.2 cap after the tau fix) | date: 2026-12-17]
+        self.u_max = u_max
+        # [AGENT EDIT END]
 
         super().__init__(**kwargs)
 
@@ -101,7 +109,9 @@ class ShortTermPlasticity(Layer):
 
         tau_bounds = (tau_min, np.inf)
         if self.dep_only or self.quick_eval:
-            u_bounds = (1e-6, 0.2)
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: configurable u upper bound | date: 2026-12-17]
+            u_bounds = (1e-6, getattr(self, 'u_max', 0.2))
+            # [AGENT EDIT END]
         else:
             u_bounds = (-np.inf, np.inf)
 
@@ -235,6 +245,10 @@ class ShortTermPlasticity(Layer):
                 if np.sum(np.isnan(depression_per_bin))>0:
                     print('hit a nan')
 
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: trapezoid approximation gives depression <0 when u*input per bin > ~0.45; clip to the valid range (matches TF) | date: 2026-12-17]
+            depression_per_bin = np.clip(depression_per_bin, 0, 1)
+            # [AGENT EDIT END]
+
             # Shift depression forward in time by one to allow STP to kick in
             # after the stimulus changes.
             out = np.multiply(
@@ -339,7 +353,13 @@ class ShortTermPlasticity(Layer):
         options = keyword.split('.')
         shape = pop_shape(options)
 
-        return ShortTermPlasticity(shape=shape)
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: u{N} keyword option sets u_max | date: 2026-12-17]
+        kwargs = {}
+        for op in options[1:]:
+            if op.startswith('u') and len(op) > 1 and op[1].isdigit():
+                kwargs['u_max'] = float(op[1:].replace('d', '.'))
+        return ShortTermPlasticity(shape=shape, **kwargs)
+        # [AGENT EDIT END]
 
     def as_tensorflow_layer(self, **kwargs):
 
@@ -445,6 +465,9 @@ class ShortTermPlasticity(Layer):
                     imu = tf.where(valid, imu, 1.0)
                     _td = 1 - tf.exp(tf.math.log(imu) - tf.math.log(mu))
                     _td = tf.where(valid, _td, 1.0)
+                    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: clip depression to [0, 1] (approximation goes <0 at large u*input), matches numpy evaluate | date: 2026-12-17]
+                    _td = tf.clip_by_value(_td, 0.0, 1.0)
+                    # [AGENT EDIT END]
 
                     x0 = xi[:, -1:]
                     imu0 = imu[:, -1:] / mu[:, -1:]
