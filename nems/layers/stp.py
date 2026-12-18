@@ -83,8 +83,13 @@ class ShortTermPlasticity(Layer):
         """
 
 
-        u0, tau0 = self.seconds_to_bins(self.fs, 0.025, 0.5)     # 0.1 frac, 100 ms
-        _, tau_min = self.seconds_to_bins(self.fs, 0.1, 0.0001) #   10 ms
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: tau init was converted to bins twice (seconds_to_bins, then x100 in evaluate) -> 50 s recovery at init, tau never learned | date: 2026-12-17]
+        # Parameter units, as used by evaluate() and the TF layer:
+        #   u: fraction released per bin; tau: units of 100 bins (tau_bins = tau*100).
+        u0 = 0.025                       # 2.5% per bin
+        tau0 = 0.5 * self.fs / 100       # 500 ms recovery
+        tau_min = 1 / 100                # 1 bin (10 ms at fs=100)
+        # [AGENT EDIT END]
         # u0, tau0 = 0.1, 1.0  # 10% rp, 50 ms recovery
         # tau_min = 0.001  #   1 ms
 
@@ -391,12 +396,12 @@ class ShortTermPlasticity(Layer):
                 #    # TODO: is this expanding along the right dim? tstim dims: (None, time, chans)
                 #    tstim = tstim - tf.expand_dims(parent_x0, axis=1)
 
-                # convert a & tau units from sec to bins
-                ui = tf.math.abs(tf.reshape(self.u, (1, -1))) / fs * 100
+                # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: match numpy evaluate(): u per bin, tau*100 bins (was u/fs*100, same only at fs=100); chunksize is in bins (was *fs = 2000 bins -> exp overflow -> NaN) | date: 2026-12-17]
+                ui = tf.math.abs(tf.reshape(self.u, (1, -1)))
                 taui = tf.math.abs(tf.reshape(self.tau, (1, -1))) * 100
 
-                # convert chunksize from sec to bins
-                chunksize = int(parent_chunksize * fs)
+                chunksize = int(parent_chunksize)
+                # [AGENT EDIT END]
 
                 #if crosstalk:
                 #    # assumes dim of u is 1 !
