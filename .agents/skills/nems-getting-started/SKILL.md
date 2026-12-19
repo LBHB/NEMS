@@ -75,6 +75,7 @@ fit, then refine with a lower learning rate.
 | `13_state.py` | state-dependent models (StateGain) |
 | `14_*`, `15_*`, `16_*` | manifold projection, small NN / CNN toy examples |
 | `17_acnet_embeddings.py` | pretrained ACNet front end |
+| `18_ln_stp_population_fit.py` | population LN vs LN+STP (`stp.u2`) on 55 cells: test r scatter, LN STRF vs STP dPCs (dSTRF warm-up) and SSRFs (`nems.tools.dstrf.compute_ssrf` / `plot_ssrf`), TF; model block diagrams (`Model.plot_diagram`), STP u vs tau and per-unit net u, tau; ~15 min on a GPU <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: tutorial 18 | date: 2026-12-18] --> |
 
 Some tutorials are marked "may not actually work yet". **TODO:** run each tutorial headless
 (`MPLBACKEND=Agg`) and record which ones pass, and their runtime on CPU and GPU.

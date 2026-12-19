@@ -1188,9 +1188,11 @@ class Model:
 
         return new_model
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
     def dstrf(self, stim, D=25, out_channels=None, t_indexes=None,
               backend='tf', reset_backend=False, method='jacobian', backend_options=None,
-              remove_nl=False, verbose=1, **eval_kwargs):
+              remove_nl=False, verbose=1, warmup=0, **eval_kwargs):
+    # [AGENT EDIT END]
         """
         :param stim: input stimulus used to compute jacobian --> dSTRF
         :param D: memory of dSTRF (in time bins)
@@ -1201,17 +1203,30 @@ class Model:
         :param method: {'jacobian', 'delta'}
         :param backend_options: pass-through options for backend initialization
         :param verbose: future support for verbosity control
+        :param warmup: extra bins of stimulus history evaluated before the D-lag window (default 0). The model
+            is run on D + warmup bins ending at each t_index and only the last D lags of the jacobian are kept.
+            Use it for layers with state that outlasts D (eg stp): without it, the oldest lag stands in for all
+            earlier history (stp pads each slice with copies of its first bin). Every t_index must be
+            >= D + warmup - 1.
         :param eval_kwargs: pass-through options for model evaluation (req'd for backend init)
         :return:  dstrf : dict, each k,v pair is a [unit X t_index X lag X input_channel] array
                           typically dstrf['input'][cellid, t_index, :, :] is the spectro-temporal filter
                           for one cell at one time. other keys exist for models with multiple inputs.
         """
         if out_channels is None: out_channels=[0]
-        if t_indexes is None: t_indexes = np.arange(D,D*10,D)
+        if t_indexes is None: t_indexes = np.arange(D,D*10,D) + int(warmup)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup | date: 2026-12-18]
         if backend_options is None: backend_options = {}
         if not isinstance(stim, dict):
             stim = {'input': stim}
-        input = {key: stim[key][np.newaxis, :D, :] for key in stim.keys()}
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
+        L = D + int(warmup)                                   # bins evaluated per t_index
+        t_indexes = np.asarray(t_indexes)
+        if (t_indexes < L - 1).any():
+            raise ValueError(f'dstrf: t_indexes must be >= D + warmup - 1 = {L - 1} (min {t_indexes.min()})')
+        input = {key: stim[key][np.newaxis, :L, :] for key in stim.keys()}
+        if getattr(self, '_dstrf_backend_len', None) not in (None, L):
+            reset_backend = True                              # backend was built for another slice length
+        # [AGENT EDIT END]
 
         # Get Backend subclass if not running in place on the same backend
         if reset_backend | (self.dstrf_backend is None):
@@ -1238,16 +1253,20 @@ class Model:
             self.dstrf_backend = backend_class(
                 dstrf_model, data, verbose=verbose, eval_kwargs=eval_kwargs,
                 **backend_options )
+            self._dstrf_backend_len = L  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup | date: 2026-12-18]
 
         dstrf = {key: np.zeros((len(out_channels), len(t_indexes), data.shape[2], D)) for key, data in input.items()}
-        log.info(f"dSTRF for {len(out_channels)} out channels")
+        log.info(f"dSTRF for {len(out_channels)} out channels" + (f", warmup {warmup} bins" if warmup else ""))
 
         # SVD 2024-03-10 - Vectorized out_channels loop. Duh. Unclear why this wasn't happening before!
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
         for timeidx, time in enumerate(t_indexes):
-            s = [stim[key][np.newaxis, (time - D + 1):(time+1), :].astype('float32') for key in stim.keys()]
+            s = [stim[key][np.newaxis, (time - L + 1):(time+1), :].astype('float32') for key in stim.keys()]
             jacobian_matrix = self.dstrf_backend.get_jacobian(s, out_channels)
             for idx, key in enumerate(dstrf.keys()):
-                dstrf[key][:, timeidx, :, :] = np.moveaxis(jacobian_matrix[idx][:, 0, :, :].numpy(), [1,2], [2,1])
+                # jacobian (out, 1, L, chan) -> keep the last D lags -> (out, chan, D)
+                dstrf[key][:, timeidx, :, :] = np.moveaxis(jacobian_matrix[idx][:, 0, -D:, :].numpy(), [1,2], [2,1])
+        # [AGENT EDIT END]
 
         #for outidx, out_channel in enumerate(out_channels):
         #    if ('cellids' in self.meta.keys()) & ('r_test' in self.meta.keys()):
@@ -1849,6 +1868,17 @@ class Model:
         """
         from nems.visualization import plot_model
         return plot_model(self, input, target, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: block diagram of the model's layers | date: 2026-12-19]
+    def plot_diagram(self, ax=None, **kwargs):
+        """Block diagram of the layers, box height ~ number of channels.
+
+        Alias for `nems.visualization.model.plot_model_diagram`. Draws in `ax`
+        if given, otherwise in a new figure; returns the axes.
+        """
+        from nems.visualization import plot_model_diagram
+        return plot_model_diagram(self, ax=ax, **kwargs)
+    # [AGENT EDIT END]
 
     # added .summary() to mirror tensorflow models, for intuitive comparisons.
     def summary(self):

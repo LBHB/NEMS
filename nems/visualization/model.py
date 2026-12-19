@@ -1047,3 +1047,250 @@ def plot_dpcs_comparison(model, input, t_skip=20, title="DPCA Comparisons", xuni
 
     fig.tight_layout()
     return base_gs
+
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: block diagram of a model's layers (Model.plot_diagram) | date: 2026-12-19]
+def _layer_out_channels(layer):
+    """Number of output channels of a layer, from the last entry of its shape."""
+    shape = getattr(layer, 'shape', None)
+    if shape is None or len(shape) == 0:
+        return None
+    return int(shape[-1])
+
+
+def _layer_options(layer):
+    """Keyword-style option labels (eg 'g', 'p', 'l2:4', 'u2') for a layer."""
+    cls = type(layer).__name__
+    opts = []
+    if 'Gaussian' in cls:
+        opts.append('g')
+    if getattr(layer, 'positive_only', False):
+        opts.append('p')
+    if getattr(layer, 'norm_coefficients', False):
+        opts.append('n')
+    if cls == 'ShortTermPlasticity':
+        u_max = getattr(layer, 'u_max', 0.2)
+        if u_max != 0.2:
+            opts.append(f'u{u_max:g}')
+        if getattr(layer, 'dep_only', False):
+            opts.append('dep')
+        if getattr(layer, 'crosstalk', 0):
+            opts.append(f'x{layer.crosstalk:g}')
+    if getattr(layer, 'include_anticausal', False):
+        opts.append('nc')
+    stride = getattr(layer, 'stride', 1)
+    if isinstance(stride, (int, np.integer)) and stride > 1:
+        opts.append(f's{stride}')
+    if cls == 'RectifiedLinear':
+        if getattr(layer, 'no_offset', True) and getattr(layer, 'no_gain', True):
+            opts.append('s')
+    reg = getattr(layer, 'regularizer', None)
+    if reg:
+        opts.append(str(reg))
+    return opts
+
+
+def _layer_label(layer):
+    """Two-line label: keyword head + shape, then options."""
+    import re
+    head = re.sub(r'\d+$', '', str(layer.name)) or type(layer).__name__
+    shape = getattr(layer, 'shape', None)
+    dims = 'x'.join(str(s) for s in shape) if shape else ''
+    line1 = f'{head}.{dims}' if dims else head
+    opts = _layer_options(layer)
+    return line1 + ('\n.' + '.'.join(opts) if opts else '')
+
+
+# Layers whose gain depends on recent input (feedback-like adaptation): drawn
+# in their own color, apart from static nonlinearities.
+_ADAPTIVE_LAYERS = ('ShortTermPlasticity',)
+
+
+# Stand-in sizes for the N (input channels) and R (output units) placeholders
+# of a keyword string; odd values so they can be found again in layer shapes.
+_N_SENTINEL, _R_SENTINEL = 9967, 9973
+
+
+def _model_from_placeholder_keywords(keywords):
+    """Model from a keyword string that may use N / R for its sizes.
+
+    N and R in the shape option of each keyword (eg `wc.Nx1x90`, `wc.120xR`,
+    `dexp.R`) are replaced by sentinel sizes, which plot_model_diagram turns
+    back into 'N' / 'R'.
+    """
+    import re
+    from nems import Model
+
+    def sub(opt):
+        if re.fullmatch(r'[0-9NR]+(x[0-9NR]+)*', opt):
+            return opt.replace('N', str(_N_SENTINEL)).replace('R', str(_R_SENTINEL))
+        return opt
+
+    kws = []
+    for kw in keywords.split('-'):
+        head, *opts = kw.split('.')
+        kws.append('.'.join([head] + [sub(o) for o in opts]))
+    return Model.from_keywords('-'.join(kws))
+
+
+def plot_model_diagram(model, ax=None, input_channels=None, scale='linear',
+                       min_height=0.12, box_width=0.55, gap=0.45,
+                       fontsize=8, title=None, show_counts=True,
+                       n_scale=32, r_shrink=0.9, symbols=False):
+    """Block diagram of a model's layers, left to right.
+
+    Each layer is a box whose height is proportional to its number of output
+    channels (the last entry of `layer.shape`); the first box is the model
+    input. Boxes are labeled with the layer's keyword head, shape and options
+    (eg `.g` Gaussian, `.p` positive-only, regularizer `l2:4`, STP `u2`),
+    written vertically inside the box when it fits, otherwise below it.
+    Linear layers are blue, static nonlinearities orange, and adaptive
+    layers with history-dependent gain (STP, a kind of feedback) green.
+
+    Layers are drawn in `model.layers` order; branching data maps
+    (multiple inputs/outputs) are not shown.
+
+    Parameters
+    ----------
+    model : nems.models.base.Model or str
+        A model, or a keyword string (eg `'wc.Nx1x90.g-fir.15x1x90-wc.90xR-dexp.R'`).
+        In a keyword string, an unspecified input size N is labeled 'N' and
+        drawn as if it were `n_scale` channels; an unspecified output size R
+        is labeled 'R' and drawn at `r_shrink` times the height of the
+        layer before it (later R layers keep that height).
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw in. If None, a new figure is made.
+    input_channels : int, optional
+        Number of input channels. Default: first dimension of the first
+        layer's shape.
+    scale : {'linear', 'sqrt', 'log'}
+        How channel count maps to box height.
+    min_height : float
+        Smallest box height, as a fraction of the tallest.
+    box_width, gap : float
+        Box width and space between boxes (the tallest box has height 1).
+    fontsize : float
+    title : str, optional
+    show_counts : bool
+        Write the channel count above each box.
+    n_scale : int
+        Channel count used to size boxes of N channels.
+    r_shrink : float
+        Height of the first R box relative to the box before it.
+    symbols : bool
+        For a built model, label the input count 'N=<n>' and the output count
+        of the last layer, and of the layers just before it with the same
+        size, 'R=<r>'. Box heights stay true to the numbers. Ignored for a
+        keyword string, which already shows N and R.
+
+    Returns
+    -------
+    ax : matplotlib.axes.Axes
+
+    """
+    from matplotlib.patches import FancyBboxPatch
+
+    if isinstance(model, str):
+        model = _model_from_placeholder_keywords(model)
+    layers = list(model.layers)
+    if input_channels is None:
+        shape0 = getattr(layers[0], 'shape', None)
+        input_channels = int(shape0[0]) if shape0 else None
+
+    blocks = [('input', input_channels, 'input')]
+    for layer in layers:
+        if type(layer).__name__ in _ADAPTIVE_LAYERS:
+            kind = 'adapt'
+        elif layer.is_nonlinearity:
+            kind = 'nl'
+        else:
+            kind = 'lin'
+        blocks.append((_layer_label(layer), _layer_out_channels(layer), kind))
+
+    def _sym(text):
+        return (str(text).replace(str(_N_SENTINEL), 'N')
+                .replace(str(_R_SENTINEL), 'R'))
+
+    raw = [b[1] for b in blocks]
+    is_r = [n == _R_SENTINEL for n in raw]
+    counts = np.array([n_scale if n == _N_SENTINEL else (n or 1) for n in raw],
+                      dtype=float)
+    f = {'linear': lambda x: x, 'sqrt': np.sqrt, 'log': np.log1p}[scale]
+    known = ~np.array(is_r)
+    heights = np.ones(len(blocks))
+    heights[known] = np.maximum(f(counts[known]) / f(counts[known]).max(), min_height)
+    for i in range(1, len(blocks)):
+        if is_r[i]:
+            heights[i] = heights[i - 1] if is_r[i - 1] else r_shrink * heights[i - 1]
+    count_text = [_sym(n) if n else n for n in raw]
+    if symbols and not any(n in (_N_SENTINEL, _R_SENTINEL) for n in raw):
+        if raw[0]:
+            count_text[0] = f'N={raw[0]}'
+        r_out = raw[-1]
+        i = len(raw) - 1
+        while i > 0 and raw[i] == r_out and r_out:
+            count_text[i] = f'R={r_out}'
+            i -= 1
+    blocks = [(_sym(label), c, kind) for (label, n, kind), c in zip(blocks, count_text)]
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(1 + 0.9 * len(blocks), 2.6))
+    fig = ax.figure
+    colors = {'input': ('#e8e8e8', '#777777'), 'lin': ('#cfe3f3', '#0173b2'),
+              'nl': ('#fbe1c0', '#de8f05'), 'adapt': ('#c9ebdf', '#029e73')}
+
+    xs = np.arange(len(blocks)) * (box_width + gap)
+    boxes, texts = [], []
+    for x, h, (label, n, kind) in zip(xs, heights, blocks):
+        face, edge = colors[kind]
+        box = FancyBboxPatch((x, -h / 2), box_width, h,
+                             boxstyle='round,pad=0,rounding_size=0.04',
+                             facecolor=face, edgecolor=edge, lw=1.2)
+        ax.add_patch(box)
+        boxes.append((x, h))
+        texts.append(ax.text(x + box_width / 2, 0, label, rotation=90,
+                             ha='center', va='center', fontsize=fontsize,
+                             multialignment='center'))
+        if show_counts and n:
+            ax.text(x + box_width / 2, h / 2 + 0.03, str(n), ha='center',
+                    va='bottom', fontsize=fontsize, color='0.3')
+    for x0, x1 in zip(xs[:-1], xs[1:]):
+        ax.annotate('', xy=(x1, 0), xytext=(x0 + box_width, 0),
+                    arrowprops=dict(arrowstyle='->', color='0.4', lw=1))
+
+    ax.set_xlim(xs[0] - 0.15, xs[-1] + box_width + 0.15)
+    ax.set_ylim(-0.62, 0.62)
+    ax.set_aspect('equal')
+    ax.axis('off')
+    if title:
+        ax.set_title(title, fontsize=fontsize + 1)
+
+    # A label that doesn't fit inside its box first shrinks (down to 75% of
+    # fontsize), then moves below the box (rotated, top-aligned).
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    inv = ax.transData.inverted()
+
+    def _extent(t):
+        bb = t.get_window_extent(renderer=renderer)
+        (x0, y0), (x1, y1) = inv.transform([[bb.x0, bb.y0], [bb.x1, bb.y1]])
+        return x1 - x0, y1 - y0
+
+    low = -0.62
+    for (x, h), t in zip(boxes, texts):
+        fits = False
+        for fs in np.linspace(fontsize, 0.75 * fontsize, 4):
+            t.set_fontsize(fs)
+            w, ht = _extent(t)
+            if ht <= h * 0.92 and w <= box_width * 0.95:
+                fits = True
+                break
+        if not fits:
+            t.set_fontsize(fontsize)
+            w, ht = _extent(t)
+            t.set_position((x + box_width / 2, -h / 2 - 0.04))
+            t.set_va('top')
+            low = min(low, -h / 2 - 0.04 - ht - 0.03)
+    ax.set_ylim(low, 0.62)
+    return ax
+# [AGENT EDIT END]
