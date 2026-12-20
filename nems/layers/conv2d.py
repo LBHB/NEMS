@@ -693,3 +693,17 @@ class Conv2d(Layer):
         conv = Conv2d_class(**kwargs)
 
         return conv
+
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: keyword options for Layer.label / long_label | date: 2026-12-20]
+    def keyword_options(self, long=False):
+        """Options in `conv2d` keyword form: pooling (stack / max / cat) and
+        stride (s{XY}); long adds the regularizer."""
+        opts = []
+        pool = str(getattr(self, 'pool_type', 'AVG')).upper()
+        if pool != 'AVG':
+            opts.append(pool.lower())
+        stride = list(getattr(self, 'stride', (1, 1, 1, 1)))
+        if len(stride) == 4 and (stride[1] != 1 or stride[2] != 1):
+            opts.append(f's{stride[1]}{stride[2]}')
+        return opts + super().keyword_options(long=long)
+    # [AGENT EDIT END]

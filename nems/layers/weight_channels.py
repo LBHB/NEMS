@@ -186,6 +186,21 @@ class WeightChannels(Layer):
 
         return wc
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: keyword options for Layer.label / long_label | date: 2026-12-20]
+    def keyword_options(self, long=False):
+        """Options in `wc` keyword form: b, g, p, n (+ regularizer if long)."""
+        opts = []
+        if isinstance(self, (WeightChannelsMulti, WeightChannelsMultiGaussian)):
+            opts.append('b')
+        if isinstance(self, (WeightChannelsGaussian, WeightChannelsMultiGaussian)):
+            opts.append('g')
+        if getattr(self, 'positive_only', False):
+            opts.append('p')
+        if getattr(self, 'norm_coefficients', False):
+            opts.append('n')
+        return opts + super().keyword_options(long=long)
+    # [AGENT EDIT END]
+
     def as_tensorflow_layer(self, **kwargs):
         """Return a Keras layer that applies the weighted channel mixing.
 

@@ -551,6 +551,8 @@ def simple_strf(model, fir_idx=1, wc_idx=0, fs=None, title=None, ax=None, fig=No
         Integer index of the FiniteImpulseResponse Layer.
     wc_idx : int; defualt=0.
         Integer index of the WeightChannels Layer, if present.
+    fs : float; optional.
+        Sampling rate (Hz): time lag axis in seconds. Default None: lag in bins.  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: document fs | date: 2026-12-20]
     ax : Matplotlib axes; optional.
         Axis on which to generate the plot.
     fig : Matplotlib Figure; optional.
@@ -562,8 +564,9 @@ def simple_strf(model, fir_idx=1, wc_idx=0, fs=None, title=None, ax=None, fig=No
     
     """
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fs=None crashed plot_strf (int / None); fig was undefined when ax was given | date: 2026-12-20]
     if ax is not None:
-        pass
+        fig = ax.figure
     elif 'nonlinearity' in str(type(model.layers[-1])):
         fig,axs = plt.subplots(1,2)
         ax = axs[0]
@@ -574,9 +577,10 @@ def simple_strf(model, fir_idx=1, wc_idx=0, fs=None, title=None, ax=None, fig=No
         fig, ax = plt.subplots()
 
     fir_layer, wc_layer = model.layers[fir_idx, wc_idx]
-    plot_strf(fir_layer, wc_layer, ax=ax, fs=fs)
-    ax.set_xlabel('Time lag')
-    ax.set_ylabel('Freuqency channel')
+    plot_strf(fir_layer, wc_layer, ax=ax, fs=1 if fs is None else fs)
+    ax.set_xlabel('Time lag (bins)' if fs is None else 'Time lag (s)')
+    ax.set_ylabel('Frequency channel')
+    # [AGENT EDIT END]
     if title is not None:
         fig.suptitle(title)
     return fig
@@ -986,67 +990,7 @@ def plot_dpcs(dpca, ax=None, title="DSTRF PC", xunits='Bins'):
     ax.text(ax.get_xlim()[0], ax.get_ylim()[1], 'DPCAs', va='top', bbox=_TEXT_BBOX)
     return ax
 
-def plot_dpcs_comparison(model, input, t_skip=20, title="DPCA Comparisons", xunits='Bins', **dstrf_kwargs):
-    """
-    Using PCA's and DSTRF's to plot PC adjustments over fit data
-    and see PC of overall DSTRF's. Returns base GridSpec
-
-    pc_len and t_steps allow for optimized and excitatory PCA's,
-    modify these values to create faster dpca's or more relevant dpca's
-    
-    Parameters
-    ----------
-    model: Model
-        Fitted Model object to be used for DSTRF and predictions
-    input: np.ndarray
-        Input data to be used for prediction and DSTRF
-    t_skip: Int
-        How many input values to repeatedly skip over when creating a full dstrf
-    t_len: Int
-        Length of the input you wish to fully process for full dstrf
-    title: String
-        Suptitle for the plot figure
-    xunits: String
-        Unit value name to append to x_label
-    
-    """
-    # We need to define D before we can create any time indexes for our DSTRF
-    D=25
-    if dstrf_kwargs['D']:
-        D = dstrf_kwargs['D']
-
-    t_indexes = np.arange(D, len(input), t_skip)
-    pred_model = model.predict(input)
-
-    full_dstrf = model.dstrf(input, t_indexes=t_indexes, **dstrf_kwargs)
-    short_dstrf = model.dstrf(input, **dstrf_kwargs)
-
-    full_dpca = compute_dpcs(full_dstrf)
-    short_dcpa = compute_dpcs(short_dstrf)
-
-    # Base gridspec to subspec our graphs below
-    fig = plt.figure()
-    base_gs = gridspec.GridSpec(4, 1, figure=fig)
-    fig.supxlabel(f'Time({xunits})')
-    fig.suptitle(title)
-
-    # Input, PCA's, and DPCA graphs added to our base gridspec
-    gs = [base_gs[x].subgridspec(1,1) for x in range(base_gs.get_geometry()[0]-1)]
-    gs.append(base_gs[3].subgridspec(1, short_dcpa['pcs'].shape[1]))
-    gs_ax = [fig.add_subplot(y[0,0]) for y in gs]
-    gs_ax.append(fig.add_subplot(gs[3][:, :]))
-
-    input_plot = plot_data(input, ax=gs_ax[0], title="Input", imshow=True, figure_kwargs={'show_x': True,'legend':False, 'y_label': 'Hz'}, display_ratio=1.0)
-    predict_plot = plot_data(pred_model, title='Prediction', ax=gs_ax[1], figure_kwargs={'legend':False, 'margins':(0, 999), 'show_x': True}, display_ratio=1.0)
-    dpca_plot = plot_dpcs(full_dpca, ax=gs_ax[2])
-
-    # DSTRF heatmaps
-    for idx, ax in enumerate(gs[3].subplots()):
-        data = np.fliplr(short_dcpa['pcs'][0,idx,:,:])
-        plot_data(data, ax=ax, ds_imshow=True, title=f'DPCA: {idx}', figure_kwargs={'legend':False, 'show_x':False}, display_ratio=1.0)
-
-    fig.tight_layout()
-    return base_gs
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: removed plot_dpcs_comparison (broken since compute_dpcs returned a tuple; redundant with plot_dstrf, nems.tools.dstrf plots and tutorial 12) | date: 2026-12-20]
 
 
 # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: block diagram of a model's layers (Model.plot_diagram) | date: 2026-12-19]
@@ -1058,46 +1002,10 @@ def _layer_out_channels(layer):
     return int(shape[-1])
 
 
-def _layer_options(layer):
-    """Keyword-style option labels (eg 'g', 'p', 'l2:4', 'u2') for a layer."""
-    cls = type(layer).__name__
-    opts = []
-    if 'Gaussian' in cls:
-        opts.append('g')
-    if getattr(layer, 'positive_only', False):
-        opts.append('p')
-    if getattr(layer, 'norm_coefficients', False):
-        opts.append('n')
-    if cls == 'ShortTermPlasticity':
-        u_max = getattr(layer, 'u_max', 0.2)
-        if u_max != 0.2:
-            opts.append(f'u{u_max:g}')
-        if getattr(layer, 'dep_only', False):
-            opts.append('dep')
-        if getattr(layer, 'crosstalk', 0):
-            opts.append(f'x{layer.crosstalk:g}')
-    if getattr(layer, 'include_anticausal', False):
-        opts.append('nc')
-    stride = getattr(layer, 'stride', 1)
-    if isinstance(stride, (int, np.integer)) and stride > 1:
-        opts.append(f's{stride}')
-    if cls == 'RectifiedLinear':
-        if getattr(layer, 'no_offset', True) and getattr(layer, 'no_gain', True):
-            opts.append('s')
-    reg = getattr(layer, 'regularizer', None)
-    if reg:
-        opts.append(str(reg))
-    return opts
-
-
 def _layer_label(layer):
-    """Two-line label: keyword head + shape, then options."""
-    import re
-    head = re.sub(r'\d+$', '', str(layer.name)) or type(layer).__name__
-    shape = getattr(layer, 'shape', None)
-    dims = 'x'.join(str(s) for s in shape) if shape else ''
-    line1 = f'{head}.{dims}' if dims else head
-    opts = _layer_options(layer)
+    """Two-line label from Layer.long_label: keyword + shape, then options."""
+    line1 = '.'.join([layer.keyword_head] + ([layer.shape_label] if layer.shape_label else []))
+    opts = layer.keyword_options(long=True)
     return line1 + ('\n.' + '.'.join(opts) if opts else '')
 
 

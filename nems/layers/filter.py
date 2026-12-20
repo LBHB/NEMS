@@ -407,6 +407,30 @@ class FiniteImpulseResponse(Layer):
         fir = fir_class(**kwargs)
 
         return fir
+
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: keyword options for Layer.label / long_label | date: 2026-12-20]
+    def keyword_options(self, long=False):
+        """Options in `fir` / `strf` keyword form.
+
+        Short: pole-zero form (p{N}z{M}fs{F}), activation, skip (sk{N} /
+        skl{N}) and stride (s{N}). Long adds dec and the regularizer.
+        """
+        opts = []
+        if isinstance(self, PoleZeroFIR):
+            opts.append(f'p{self.n_poles}z{self.n_zeros}fs{self.fs}')
+        activation = getattr(self, 'activation', None)
+        if activation:
+            opts.append(str(activation))
+        alpha = getattr(self, 'skip_alpha', 0) or 0
+        if alpha:
+            opts.append(f"{'skl' if alpha < 0 else 'sk'}{int(round(abs(alpha) * 100))}")
+        stride = getattr(self, 'stride', 1)
+        if isinstance(stride, (int, np.integer)) and stride > 1:
+            opts.append(f's{stride}')
+            if long and getattr(self, 'pool_mode', 'mean') == 'decimate':
+                opts.append('dec')
+        return opts + super().keyword_options(long=long)
+    # [AGENT EDIT END]
     
     def as_tensorflow_layer(self, input_shape, **kwargs):
         """Convert FiniteImpulseResponse to a TensorFlow Keras Layer.

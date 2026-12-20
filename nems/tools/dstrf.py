@@ -8,8 +8,10 @@ import warnings
 
 log = logging.getLogger(__name__)
 
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: pc_var output: fraction of total dSTRF variance per component | date: 2026-12-20]
 def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=False,
-                 as_dict=False, flip_sign=True, method='pca'):
+                 as_dict=False, flip_sign=True, method='pca', return_var=False):
+# [AGENT EDIT END]
     """
     Perform PCA on 4D dstrf matrix, separately for each output channel
     dstrf matrix is [output X time X input channel X time lag]
@@ -24,9 +26,17 @@ def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=F
        excloude outlier dstrf samples with high variance: variance(sample)/average_variance > snr_threshold
     :param as_dict: bool
        if True, return results as a dict rather than tuple
+    :param return_var: bool
+       if True (and as_dict is False), return (pcs, pc_mag, pc_var)
     :return: depends on input format:
-        as_dict==True: dict with keys pcs, pc_mag, projection
-        as_dict==False: tuple: (pcs, pc_mag)
+        as_dict==True: dict with keys pcs, pc_mag, pc_var, projection, mean
+        as_dict==False: tuple: (pcs, pc_mag), or (pcs, pc_mag, pc_var) if return_var
+      pc_mag (pc, unit): sqrt(explained variance), or sqrt(explained variance ratio) if norm_mag
+        (first_lin: plain variance fraction if norm_mag; method='fa': relative weight)
+      pc_var (pc, unit): fraction of the unit's total dSTRF variance (around its mean dSTRF, over
+        the samples used for the fit) along each component; for PCA this is the explained variance
+        ratio. Same definition for every method (fa components are not orthogonal, so their
+        fractions can overlap). NaN for degenerate units.
     """
 
     from sklearn.decomposition import PCA, FactorAnalysis
@@ -43,6 +53,7 @@ def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=F
         dmean = np.zeros([s[0]]+s[2:])
         pcs = np.zeros(s)
         pc_mag = np.zeros((pc_count, channel_count))
+        pc_var = np.full((pc_count, channel_count), np.nan)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: pc_var output: fraction of total dSTRF variance per component | date: 2026-12-20]
         projection = np.zeros((channel_count, input_dstrf.shape[1], pc_count))
 
         for c in range(channel_count):
@@ -150,6 +161,11 @@ def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=F
             dmean[c] = np.reshape(features.mean(axis=0), [s[2], s[3]])
             pcs[c, :, :, :] = np.reshape(components, [pc_count, s[2], s[3]])
             pc_mag[:, c] = variance[:pc_count]
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: pc_var output: fraction of total dSTRF variance per component | date: 2026-12-20]
+            cn = components / np.linalg.norm(components, axis=1, keepdims=True)
+            fc = fit_features - fit_features.mean(axis=0, keepdims=True)
+            pc_var[:, c] = ((fc @ cn.T) ** 2).mean(axis=0)[:pc_count] / total_var
+            # [AGENT EDIT END]
             #print(projection.shape, transformed_pca.shape)
             projection[c, :, :] = transformed_pca
 
@@ -160,10 +176,15 @@ def compute_dpcs(dstrf, pc_count=3, norm_mag=False, snr_threshold=5, first_lin=F
                         #log.info(f"Flipping sign of c={c}, pc={oi}, projection oi=dim2, shape={transformed_pca.shape}")
                         pcs[c, oi] = -pcs[c,oi]
                         projection[c, :, oi] = -projection[c, :, oi]
-        return_dict[input_name] = {'pcs': pcs, 'pc_mag': pc_mag, 'projection': projection, 'mean': dmean}
+        return_dict[input_name] = {'pcs': pcs, 'pc_mag': pc_mag, 'pc_var': pc_var,  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: pc_var output | date: 2026-12-20]
+                                   'projection': projection, 'mean': dmean}
 
     if as_dict:
         return return_dict
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: return_var adds pc_var to the tuple | date: 2026-12-20]
+    elif return_var:
+        return return_dict['input']['pcs'], return_dict['input']['pc_mag'], return_dict['input']['pc_var']
+    # [AGENT EDIT END]
     else:
         return return_dict['input']['pcs'], return_dict['input']['pc_mag']
 
@@ -406,4 +427,114 @@ def plot_ssrf(ssrf=None, X=None, y=None, dpcs=None, ax=None, cmap='Greens', vmin
             a.set_xlabel(f'dPC{p1 + 1}')
             a.set_ylabel(f'dPC{p2 + 1}')
     return ax, ssrf
+# [AGENT EDIT END]
+
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: move nl_marginal, tsi_color, dpc_marginals from nems_db (nems_lbhb.analysis.dstrf); array-based dpc_marginals | date: 2026-12-20]
+TSI_COLORS = ('#377eb8', '#ff7f00', '#4daf4a')   # inverted U, monotonic, U-shaped
+
+
+def nl_marginal(xx, yy, smoothwin=7, ex_pct=0.05, bins=25):
+    """1-D binned mean of yy as a function of xx, and its tuning symmetry index (TSI).
+
+    :param xx: (T,) eg the stimulus projected onto one dPC
+    :param yy: (T,) response or prediction; NaN samples are skipped
+    :param smoothwin: hanning smoothing window (bins) applied to the binned means (< 3: none)
+    :param ex_pct: bin range is the [ex_pct, 100 - ex_pct] percentile of xx (in percent)
+    :param bins: number of equal-width bins
+    :return: (x, y, tsi): bin means of xx (bins,), smoothed bin means of yy (bins,), and
+        TSI = 1 - |sum(dy)| / sum(|dy|), signed: ~0 monotonic, > 0 U-shaped (both ends of xx
+        excite), < 0 inverted U (peaked in the middle)
+    """
+    from nems.preprocessing.filters import smooth
+    ab = np.percentile(xx, [ex_pct, 100 - ex_pct])
+    bb = np.linspace(ab[0], ab[1], bins + 1)
+    result = np.zeros((2, bins))
+    xx, yy = np.asarray(xx, dtype=float), np.asarray(yy, dtype=float)
+    idx = np.digitize(xx, bb) - 1                    # bin i <=> bb[i] <= x < bb[i+1]
+    ok = (idx >= 0) & (idx < bins) & np.isfinite(yy) & np.isfinite(xx)
+    n_ = np.bincount(idx[ok], minlength=bins)
+    nz = n_ > 0
+    result[0, nz] = np.bincount(idx[ok], weights=xx[ok], minlength=bins)[nz] / n_[nz]
+    result[1, nz] = np.bincount(idx[ok], weights=yy[ok], minlength=bins)[nz] / n_[nz]
+    x_ = result[0]
+    y_ = smooth(result[1], window_len=smoothwin)
+    dy = np.diff(y_)
+    dx = (x_[:-1] + x_[1:]) / 2
+    asym = 1 - np.abs(np.sum(dy)) / np.sum(np.abs(dy))
+    if (dy > 0).sum() == 0:
+        asym = -asym
+    elif (dy < 0).sum() == 0:
+        asym = asym
+    elif (np.mean(dx[dy > 0]) - np.mean(dx[dy < 0])) < 0:
+        asym = -asym
+    return x_, y_, asym
+
+
+def tsi_color(tsi, bd=0.33, colors=TSI_COLORS):
+    """Color for a tuning symmetry index: colors[0] if tsi < -bd (inverted U),
+    colors[1] if |tsi| <= bd (monotonic), colors[2] if tsi > bd (U-shaped)."""
+    return colors[0 if tsi < -bd else (1 if tsi < bd else 2)]
+
+
+def dpc_marginals(dpcs, X, resp, out_channels=None, pc_count=3, ex_pct=0.025, bins=25, smoothwin=7,
+                  stride=1, flip_sign=True, flip_lags=4, exclude_silence=True, norm_x=True):
+    """1-D marginal tuning of each unit's response along each of its dPCs, with tuning symmetry indexes.
+
+    Projects X onto each unit's first pc_count dPCs (`dpc_project`), then for each dPC bins the projection
+    and averages the response in each bin (`nl_marginal`, which also gives the TSI: ~0 monotonic,
+    > 0 U-shaped (both signs excite), < 0 inverted U).
+
+    :param dpcs: (n, pc, chans, lags), last lag index = lag 0 (eg `compute_dpcs(...)[0]`). A single shared
+        subspace for all units: pass it repeated, eg np.repeat(d[:1], n, axis=0)
+    :param X: stimulus, (T * stride, chans), the input the dPCs were computed on
+    :param resp: response or prediction, (T, n), column j matching dpcs[j] (eg Y[:, units]); or a list of
+        such arrays (eg [pred, resp]), in which case x / y / tsi are lists with one entry per array
+    :param out_channels: indices into dpcs / resp columns to compute (default all)
+    :param stride: stim samples per resp sample (the projection is downsampled by stride)
+    :param flip_sign: orient each dPC (and its projection). True / 'kernel': mean of its last flip_lags lags
+        (shortest latency) positive; 'resp': response (first of resp) increases with the projection
+        (corr > 0); False: as given. TSI is unchanged by the flip
+    :param exclude_silence: drop samples where sum(X) is at its minimum (eg silence in a spectrogram)
+    :param norm_x: return bin centers in SD units of the projection (TSI is scale-free)
+    :return: dict with x (n_out, pc, bins), y (n_out, pc, bins) [or lists], tsi (n_out, pc) [or list],
+        sign (n_out, pc) (+1/-1 applied), sd (n_out, pc) projection SD, out_channels
+    """
+    dpcs = np.asarray(dpcs)
+    if out_channels is None:
+        out_channels = np.arange(dpcs.shape[0])
+    out_channels = list(out_channels)
+    resps = resp if isinstance(resp, (list, tuple)) else [resp]
+    Y = dpc_project(dpcs[out_channels][:, :pc_count], X)                     # (n_out, pc, T*stride)
+    if stride > 1:
+        Y = Y[:, :, ::stride]
+        X = X[::stride]
+    keep = np.ones(Y.shape[-1], dtype=bool)
+    if exclude_silence:
+        sm = X.sum(axis=1)
+        keep = sm > sm.min()
+    n, pcc = len(out_channels), Y.shape[1]
+    sign, sd = np.ones((n, pcc)), np.zeros((n, pcc))
+    xs = [np.zeros((n, pcc, bins)) for _ in resps]
+    ys = [np.zeros((n, pcc, bins)) for _ in resps]
+    ts = [np.zeros((n, pcc)) for _ in resps]
+    for j, oc in enumerate(out_channels):
+        for i in range(pcc):
+            if flip_sign == 'resp':
+                r0 = np.asarray(resps[0])[:len(keep)][keep, oc]
+                ok = np.isfinite(r0)
+                if np.corrcoef(Y[j, i, keep][ok], r0[ok])[0, 1] < 0:
+                    sign[j, i] = -1
+            elif flip_sign and dpcs[oc, i][:, -flip_lags:].mean() < 0:
+                sign[j, i] = -1
+            xx = Y[j, i, keep] * sign[j, i]
+            sd[j, i] = xx.std()
+            for k, r in enumerate(resps):
+                x_, y_, ts[k][j, i] = nl_marginal(xx, np.asarray(r)[:len(keep)][keep, oc], smoothwin=smoothwin,
+                                                  ex_pct=ex_pct, bins=bins)
+                xs[k][j, i] = x_ / sd[j, i] if (norm_x and sd[j, i] > 0) else x_
+                ys[k][j, i] = y_
+    one = not isinstance(resp, (list, tuple))
+    return dict(x=xs[0] if one else xs, y=ys[0] if one else ys, tsi=ts[0] if one else ts, sign=sign, sd=sd,
+                out_channels=out_channels)
 # [AGENT EDIT END]

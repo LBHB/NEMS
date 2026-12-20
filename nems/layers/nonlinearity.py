@@ -35,6 +35,21 @@ class StaticNonlinearity(Layer):
         self._unfrozen_parameters = []
         self.normalize_output = normalize_output
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: keyword options for Layer.label / long_label | date: 2026-12-20]
+    def keyword_options(self, long=False):
+        """Options in keyword form: s / o / g for layers with optional
+        shift, offset and gain (relu, sig, srelu; '.s' = shift is fit)."""
+        opts = []
+        if hasattr(self, 'no_shift'):
+            if not self.no_shift:
+                opts.append('s')
+            if not getattr(self, 'no_offset', True):
+                opts.append('o')
+            if not getattr(self, 'no_gain', True):
+                opts.append('g')
+        return opts + super().keyword_options(long=long)
+    # [AGENT EDIT END]
+
     def skip_nonlinearity(self):
         """Don't use `nonlinearity`, freeze nonlinear parameters."""
         self._unfrozen_parameters = [p.name for p in self.parameters

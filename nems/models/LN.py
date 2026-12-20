@@ -1005,13 +1005,18 @@ def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01,
         strf = np.where(np.abs(strf) < threshold * np.sqrt(np.mean(strf ** 2)), 0, strf)
     # [AGENT EDIT END]
     # figure out some tuning properties
-    maxoct = int(np.log2(f_max/f_min))
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: exact octave span (was int(log2(f_max/f_min)), bw ~10% low for 200 Hz-20 kHz) and zoomed-sample positions at channel / lag centers (was index/sf and f_min..f_max edges, biasing BF toward the range ends) | date: 2026-12-20]
+    maxoct = np.log2(f_max/f_min)        # octaves spanned by the channels (f_min, f_max = band edges)
 
     sf = 4
     strfsmooth = zoom(strf, sf)
     #strfsmooth = gaussian_filter(strfsmooth, sigma=1)
     #strfsmooth[np.abs(strfsmooth) < strfsmooth.std()/2] = 0
-    ff = np.exp(np.linspace(np.log(f_min), np.log(f_max), strfsmooth.shape[0]))
+    # zoom puts its first / last samples on the first / last channel (lag) centers
+    fpos = np.linspace(0, strf.shape[0] - 1, strfsmooth.shape[0])     # position in channels
+    tpos = np.linspace(0, strf.shape[1] - 1, strfsmooth.shape[1])     # position in lag bins
+    ff = f_min * 2 ** ((fpos + 0.5) * maxoct / strf.shape[0])         # channel-center frequency
+    # [AGENT EDIT END]
     
     onsetbins = int(0.6/timestep*sf)
     mm = np.mean(strfsmooth[:, :onsetbins] * (1*(strfsmooth[:, :onsetbins] > 0)), 1)
@@ -1039,8 +1044,8 @@ def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01,
 
         tt = np.mean(np.abs(strfsmooth[blo:(bhi+1):,:]),axis=0)
         tsum = np.cumsum(tt)/np.sum(tt)
-        latbin = np.argwhere(tsum>=0.25)[0][0]/sf
-        offlatbin = np.argwhere(tsum>=0.65)[0][0]/sf
+        latbin = tpos[np.argwhere(tsum>=0.25)[0][0]]       # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: lag position of the zoomed sample (was index/sf) | date: 2026-12-20]
+        offlatbin = tpos[np.argwhere(tsum>=0.65)[0][0]]
         lat=latbin*timestep
         offlat=offlatbin*timestep
 
@@ -1059,13 +1064,13 @@ def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01,
     res['bf'] = bf # in Hz
     res['lat'] = lat # lat in sec
     res['offlat'] = offlat # offlat in sec
-    res['bfidx'] = bfidx/sf  # in STRF bins
+    res['bfidx'] = fpos[bfidx]  # in STRF bins  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: channel position (was bfidx/sf) | date: 2026-12-20]
     res['latbin'] = latbin # lat in bins
     res['offlatbin'] = offlatbin
     res['bfpos'] = bfpos
     # bw in octaves
-    res['bloidx'] = blo/sf
-    res['bhiidx'] = bhi/sf
+    res['bloidx'] = fpos[blo]   # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: channel positions (were blo/sf, bhi/sf) | date: 2026-12-20]
+    res['bhiidx'] = fpos[bhi]
     res['bw'] = (res['bhiidx'] - res['bloidx']) * stepsize
     res['stepsize'] = stepsize
     res['fcurve'] = fcurve

@@ -1,187 +1,202 @@
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: rewrite around the tested dSTRF / dPC / SSRF tools in nems.tools.dstrf; plot_dpcs_comparison removed | date: 2026-12-20]
+"""dSTRFs, dPCs and subspace receptive fields of a single neuron
+
+A linear-nonlinear (LN) model has one STRF. A nonlinear model (here a small CNN)
+does not: at each time point its output is locally linear in the recent
+stimulus, and that local filter -- the dynamic STRF (dSTRF), the gradient of the
+output with respect to the input window -- changes with the stimulus. This
+tutorial:
+
+1. fits an LN model and a small CNN to one neuron of the demo recording
+   (TAR010c, A1, natural sounds, 18-channel spectrogram at 100 Hz) and plots
+   their predicted vs actual PSTH on the test set (`plot_predictions`),
+2. computes dSTRFs at many time points (`Model.dstrf`) and shows a few of them
+   (`plot_dstrf`): constant up to a gain for the LN model, changing for the CNN,
+3. summarizes each model's dSTRFs by their principal components (dPCs,
+   `compute_dpcs`), with the fraction of dSTRF variance each one captures
+   (`pc_var`) and signs set so that the stimulus projected onto a dPC
+   correlates positively with the response (`dpc_sign_by_resp`). The LN model's
+   dPC1 is its STRF,
+4. shows the 1-D tuning along each dPC: the prediction and the actual response
+   binned against the stimulus projected onto that dPC (`dpc_marginals`), with
+   the tuning symmetry index (TSI: ~0 monotonic, > 0 U-shaped, < 0 inverted U),
+5. shows the CNN's subspace receptive field (SSRF): its prediction binned in 2-D
+   over the projections onto pairs of dPCs (`compute_ssrf`, `plot_ssrf`).
+
+The nems-subspace and nems-visualization agent skills (.agents/skills/) cover
+these functions in more detail. Tutorial 18 applies them to a population model
+with short-term plasticity. The fits take a few minutes on a CPU.
+"""
+import os
+
 import matplotlib.pyplot as plt
 import numpy as np
 
 import nems
 from nems import Model
-from nems.layers import WeightChannels, FiniteImpulseResponse, RectifiedLinear
-from nems import visualization
-from nems.tools.dstrf import compute_dpcs
+from nems.metrics import correlation
+from nems.tools.dstrf import (compute_dpcs, dpc_sign_by_resp, dpc_marginals, tsi_color,
+                              compute_ssrf, plot_ssrf)
+from nems.visualization.model import plot_predictions, plot_dstrf
 
-# nems_db import module
-from nems.backends import get_backend
-from nems.models.dataset import DataSet
+CID = 40               # demo neuron (TAR010c-51-1: the CNN predicts it much better than the LN model)
+D = 15                 # dSTRF window, lags (0-140 ms); matches the 15-lag fir
+TIMESTEP = 10          # spacing of dSTRF time points, bins
+N_PC = 3               # dPCs to show
+FS = 100
+EPOCH_LEN = 550        # bins per training sample (for the validation split)
+FIGDIR = os.environ.get('NEMS_TUTORIAL_FIGDIR')  # if set, save figures there instead of showing them
 
-# Importing Demo Data
-nems.download_demo()
-training_dict, test_dict = nems.load_demo("TAR010c_data.npz")
-
-cid=29 # Picking our cell to pull data from
-cellid = training_dict['cellid'][cid]
-spectrogram_fit = training_dict['spectrogram']
-response_fit = training_dict['response'][:,[cid]]
-spectrogram_test = test_dict['spectrogram']
-response_test = test_dict['response'][:,[cid]]
-
-#  dstrfs from LN and CNN
-
-# Basic Linear Model
-ln = Model()
-ln.add_layers(
-    WeightChannels(shape=(18, 3)),  # 18 spectral channels->1 composite channels
-    FiniteImpulseResponse(shape=(10, 3)),  # 15 taps, 1 spectral channels
-    RectifiedLinear(shape=(1,), no_shift=False, no_offset=False)           # static nonlinearity, 1 output
-)
-ln.name = f"LN_Model"
-
-# A None linear CNN model
-cnn = Model()
-cnn.add_layers(
-    WeightChannels(shape=(18, 1, 3)),  # 18 spectral channels->2 composite channels->3rd dimension channel
-    FiniteImpulseResponse(shape=(15, 1, 3)),  # 15 taps, 1 spectral channels, 3 filters
-    RectifiedLinear(shape=(3,)), # Takes FIR 3 output filter and applies ReLU function
-    WeightChannels(shape=(3, 1)), # Another set of weights to apply
-    RectifiedLinear(shape=(1,), no_shift=False, no_offset=False) # A final ReLU applied to our last input
-)
-cnn.name = f"CNN_Model"
-
-# Fitting both our models to given fit data from our demo data import
-fitted_ln = ln.fit(spectrogram_fit, response_fit, backend='tf')
-fitted_cnn = cnn.fit(spectrogram_fit, response_fit, backend='tf')
-
-############GETTING STARTED###############
 ########################################################
-# Auditory DSTRF
-# Creating locally linear data to evaluate an strf model
-# 
-#   - Create a model and fit it for strf data
-#   - Save and provide a dataset containing layer data
-#   - Get the jacobian output of our datasets
-#   - Visualize our individual layers and data
+# Data
+# est: stimuli presented once; val (test): stimuli presented many times,
+# response averaged over repeats.
 ########################################################
-###########################
-# DSTRF
-# DSTRF is the process of creating locally
-# linear representations of a model. By mapping 
-# out sections of our model we can try and view how 
-# layers are changing during predictions
-# 
-# dstrf
-#   Stim: Stimulus to predict our model onto
-#   D: The memory of DSTRF (In time bins)
-#   out_channels: Output channels to use when generating DSTF
-#   t_indexes: Time samples
-#   backend: Set the backend used, currently support 'tf'
-#   reset_backend: Forces new initialization of backend
-#   
-###########################
+try:
+    training_dict, test_dict = nems.load_demo("TAR010c_data.npz")
+except ValueError:
+    nems.download_demo()
+    training_dict, test_dict = nems.load_demo("TAR010c_data.npz")
+cellid = training_dict['cellid'][CID]
 
-# When creating a DSTRF, we are taking a non-linear set of data
-# and finding linear representation for parts of that data. If a
-# Linear model is used, you will see that our DSTRF values will not
-# change
+# Log-compress the spectrogram, then scale each channel to [0, 1] using the fit data.
+lo = np.log1p(training_dict['spectrogram']).min(axis=0)
+hi = np.log1p(training_dict['spectrogram']).max(axis=0)
+def prep(x):
+    return (np.log1p(x) - lo) / (hi - lo)
 
-ln_dstrf = fitted_ln.dstrf(spectrogram_test, D=5, reset_backend=True)
+X_est, Y_est = prep(training_dict['spectrogram']), training_dict['response'][:, [CID]]
+X_val, Y_val = prep(test_dict['spectrogram']), test_dict['response'][:, [CID]]
+n_chan = X_est.shape[1]
 
-# Note that this linear data does not show any changes between time steps
-visualization.plot_dstrf(ln_dstrf['input'])
+# Cut the fit data into samples (S, T, N) so 20% can be held out for early stopping.
+n_ep = X_est.shape[0] // EPOCH_LEN
+Xs = X_est[:n_ep * EPOCH_LEN].reshape(n_ep, EPOCH_LEN, n_chan)
+Ys = Y_est[:n_ep * EPOCH_LEN].reshape(n_ep, EPOCH_LEN, 1)
 
-# In this example we can see how different options may provide changes
-# and how we can interact with that data
-# .shape[0]: The number of output channels from layers we're keeping track of
-# .shape[1]: Time indexes are to decide when we look into the model and save that information
-# .shape[2:4]: Output data is the actual output of a given layer at a time interval
-
-print(f'''
-      DSTRF Shape: {ln_dstrf['input'].shape} \n 
-      Output Channels: {ln_dstrf['input'].shape[0]} \n 
-      Time Indexes: {ln_dstrf['input'].shape[1]} \n 
-      Output Data: {ln_dstrf['input'].shape[2:4]}''')
-cnn_dstrf = fitted_cnn.dstrf(spectrogram_test, D=15, reset_backend=True)
+########################################################
+# Models and fits
+#   LN:  2 gaussian spectral filters -> 15-lag temporal filters -> sum -> dexp
+#   CNN: 8 gaussian spectral filters -> 15-lag temporal filters -> relu -> weighted sum -> dexp
+# Both start from a random sample of their priors (seed 1).
+########################################################
+ln = Model.from_keywords(f'wc.{n_chan}x1x2.g-fir.15x1x2-wc.2x1-dexp.1').sample_from_priors(seed=1); ln.name = 'LN'
+cnn = Model.from_keywords(f'wc.{n_chan}x1x8.g-fir.15x1x8-relu.8.s-wc.8x1-dexp.1').sample_from_priors(seed=1); cnn.name = 'CNN'
+fo = {'cost_function': 'nmse', 'learning_rate': 1e-3, 'epochs': 3000, 'validation_split': 0.2,
+      'early_stopping_delay': 100, 'early_stopping_patience': 150, 'early_stopping_tolerance': 1e-4}
+ln = ln.fit(Xs, Ys, backend='tf', fitter_options=fo, batch_size=None, verbose=0)
+cnn = cnn.fit(Xs, Ys, backend='tf', fitter_options=fo, batch_size=None, verbose=0)
 
 
-
-############ADVANCED###############
-###########################
-# Principle Components Analysis
-# Creating a DSTRF can help us create locally
-# linear sets of data at points in time,
-# but the resulting data can often be of high
-# dimensionality and hard to interpret.
-#
-# Using Principle Components we can reduce dimensionality,
-# allowing us to better interpret our DSTRF's
-#
-# nems.tools.dstf.compute_dpcs(dstrf, ...)
-#   dsrf: Given DSTRF to gather PC's from
-#   pc_count: The number of principle components to find
-#   norm_mag: If true, returns normalize variances
-#   snr_threshold: A given Signal-Noise_Ratio to filter noisy data
-#
-#   Returns: (pca, pc_mag, projections)
-###########################
-pca = compute_dpcs(cnn_dstrf)
-
-# If given multiple inputs; pca['input_key']['pcs'].shape would be equivalent
-print(f'''
-      Shape of our PCAs: {pca["pcs"].shape} \n
-      PC Mag: {pca["pc_mag"]} \n 
-      PCA projection: {pca["projection"]}''')
+def predict(model, X):
+    """Model output for X; keyword models also return intermediate layer outputs (dict), keep the last."""
+    p = model.predict(X)
+    return p['output'] if isinstance(p, dict) else p
 
 
-###########################
-# Visualizing DSTRF's
-# By viewing a heatmap of our DSTRF, we can view our data
-# at each time step, allowing us to start to intepret new
-# information.
-###########################
+figs = {}
 
-###########################
-# plot_dstrf
-# Provide a dstrf and a list of heatmaps will be plotted out
-###########################
+########################################################
+# 1. Predicted vs actual PSTH (test set)
+########################################################
+p_ln, p_cnn = predict(ln, X_val), predict(cnn, X_val)
+r_ln, r_cnn = [float(np.ravel(correlation(p, Y_val))[0]) for p in (p_ln, p_cnn)]
+print(f'{cellid}: test r LN {r_ln:.3f}, CNN {r_cnn:.3f}')
+figs['psth'] = plot_predictions({'LN': p_ln, 'CNN': p_cnn}, input=X_val, target=Y_val,
+                                correlation=True, display_ratio=1.0)
 
-# Traditional heatmap of our multidimensional set of data.
-# As you can see, this plot contains a lot of unneeded information
-visualization.plot_dstrf(cnn_dstrf['input'])
+########################################################
+# 2. dSTRFs
+# Time points every TIMESTEP bins of the fit data, with sound at the newest and
+# oldest lag of the D-bin window (silent windows give near-zero dSTRFs).
+# dstrf['input'] is (output channel, time point, spectral channel, lag), with
+# the last lag index = lag 0.
+########################################################
+smag = X_est.sum(axis=1)
+t_idx = np.arange(D, X_est.shape[0], TIMESTEP)
+t_idx = t_idx[(smag[t_idx] > 0) & (smag[t_idx - D + 1] > 0)]
+d_ln = ln.dstrf(X_est, D=D, t_indexes=t_idx, reset_backend=True)['input']
+d_cnn = cnn.dstrf(X_est, D=D, t_indexes=t_idx, reset_backend=True)['input']
+print(f'dSTRFs at {len(t_idx)} time points: shape {d_cnn.shape}')
 
-# Using our Principle Components, we have a much easier time
-# interpreting the same data
-visualization.plot_dstrf(pca['pcs'], title="PC DSTRF's")
+# 10 dSTRFs spread over the fit data (lag 0 at the left), on one color scale:
+# the LN dSTRF only changes in gain (the slope of the output nonlinearity). The
+# CNN dSTRF also changes shape, as its relu subunits turn on and off; frame to
+# frame the changes are subtle, and the dPCs below summarize them.
+show = np.linspace(0, len(t_idx) - 1, 10).astype(int)
+for name, d in [('LN', d_ln), ('CNN', d_cnn)]:
+    plot_dstrf(d[:, show], title=f'{name} dSTRFs, 10 time points')
+    figs[f'dstrf_{name.lower()}'] = plt.gcf()
 
-###########################
-# plot_dpcs_comparison
-# Directly creates a set of dstrf/pca graphs from the model 
-# and spectrogram data itself. 
-#   t_skip: How many indexes to skip at each point when creating a full dstrf
-#           from our entire input
-#   t_len: Max length of our input to reduce overall size of our input
-#          when processing entire dstrf on input
-#   title: Title of figure
-#   xunits: units to be shown on x_label
-#   **dstrf_kwargs: Keyword arguments to be passed to our dstrf calls
-###########################
+########################################################
+# 3. dPCs
+# pcs: (output channel, pc, spectral channel, lag); pc_var: (pc, output
+# channel), the fraction of the dSTRF variance along each dPC. Each dPC is then
+# signed so that the stimulus projected onto it correlates positively with the
+# response (red = more of this pattern, more spikes).
+########################################################
+pcs_ln, _, var_ln = compute_dpcs(d_ln, pc_count=N_PC, return_var=True)
+pcs_cnn, _, var_cnn = compute_dpcs(d_cnn, pc_count=N_PC, return_var=True)
+pcs_ln, _ = dpc_sign_by_resp(pcs_ln, X_est, Y_est)
+pcs_cnn, _ = dpc_sign_by_resp(pcs_cnn, X_est, Y_est)
 
-# This plot computes a DSTRF based on every single existing 
-# timestep on the length of your input. This can take time...
-visualization.plot_dpcs_comparison(fitted_cnn, spectrogram_test, t_skip=20, D=15, reset_backened=True)
+# The LN model's dPC1 is its STRF (wc x fir x wc), and it holds all the variance.
+wc1, fir, wc2 = ln.layers[0].coefficients[:, 0, :], ln.layers[1].coefficients[:, 0, :], ln.layers[2].coefficients[:, 0]
+strf = np.einsum('fk,lk,k->fl', wc1, fir, wc2)              # (chan, lag), lag 0 first
+c = np.corrcoef(pcs_ln[0, 0, :, ::-1].ravel(), strf.ravel())[0, 1]
+print(f'LN dPC1 vs STRF: r = {c:.3f}; LN pc_var {np.round(var_ln[:, 0], 3)}, CNN pc_var {np.round(var_cnn[:, 0], 3)}')
 
-###########################
-# plot_dpcs
-# Takes the core of our comparison function, and 
-# provides a graph(or figure) representing the full dpcs of the input
-#   dpca: DPCA to pull our pc's from and plot to our graph
-#   ax: Axes on which to plot, if none is given a figure will be created
-#   title, xunits: same as above
-###########################
+# Each channel is scaled by the stimulus SD so that weights on channels with
+# little input variance are not overemphasized.
+sd = X_est.std(axis=0)
+fig, ax = plt.subplots(2, N_PC, figsize=(2.2 * N_PC, 4), sharex=True, sharey=True)
+for row, (name, pcs, var) in enumerate([('LN', pcs_ln, var_ln), ('CNN', pcs_cnn, var_cnn)]):
+    for k in range(N_PC):
+        im = pcs[0, k, :, ::-1] * sd[:, None]                # lag 0 first
+        mx = np.abs(im).max()
+        ax[row, k].imshow(im, origin='lower', aspect='auto', cmap='bwr', vmin=-mx, vmax=mx,
+                          extent=[0, D * 1000 / FS, 0, n_chan])
+        ax[row, k].set_title(f'{name} dPC{k + 1} (var {var[k, 0]:.2f})', fontsize=8)
+    ax[row, 0].set_ylabel('channel (low to high freq)')
+for a in ax[-1]:
+    a.set_xlabel('lag (ms)')
+fig.tight_layout()
+figs['dpcs'] = fig
 
-# First, create a set of indexes to run a PCA on the entire inpute
-# 15 = DSTRF memory, 25 = # of indexes to skip over at each point
-# Skipping indexes can help improve our DSTRF & DPCA visualizations
-t_indexes = np.arange(15, len(spectrogram_test), 25)
+########################################################
+# 4. 1-D tuning along each dPC: prediction (color, by TSI) and actual response
+# (gray), binned against the projection (in SD units)
+########################################################
+M = dpc_marginals(pcs_cnn, X_est, [predict(cnn, X_est), Y_est], pc_count=N_PC, flip_sign=False)
+fig, ax = plt.subplots(1, N_PC, figsize=(2.2 * N_PC, 2.2), squeeze=False)
+for k, a in enumerate(ax[0]):
+    tsi = M['tsi'][0][0, k]
+    a.plot(M['x'][1][0, k], M['y'][1][0, k], color='gray', lw=.8, label='actual')
+    a.plot(M['x'][0][0, k], M['y'][0][0, k], color=tsi_color(tsi), lw=1.5, label='CNN prediction')
+    a.axvline(0, color='gray', lw=.5)
+    a.set_title(f'CNN dPC{k + 1}, TSI {tsi:.2f}', fontsize=8)
+    a.set_xlabel('projection (SD)')
+ax[0, 0].set_ylabel('mean rate')
+ax[0, 0].legend(fontsize=6, frameon=False)
+fig.tight_layout()
+figs['dpc_tuning'] = fig
 
-full_cnn_dstrf = fitted_cnn.dstrf(spectrogram_test, D=15, t_indexes=t_indexes, reset_backend=True)
+########################################################
+# 5. SSRF: the CNN prediction binned over pairs of dPC projections, minus its
+# value at (0, 0). An LN model's SSRF varies only along dPC1; structure along
+# the other axes is the CNN's nonlinear tuning.
+########################################################
+ssrf = compute_ssrf(X_est, predict(cnn, X_est)[:, 0], pcs_cnn[0], pairs=[(0, 1), (0, 2)])
+ax, _ = plot_ssrf(ssrf)
+ax[0].figure.suptitle('CNN SSRF', fontsize=9)
+ax[0].figure.tight_layout()
+figs['ssrf'] = ax[0].figure
 
-full_cnn_dpcs = compute_dpcs(full_cnn_dstrf)
-
-# Plots our newly created set of full dpc's
-visualization.plot_dpcs(full_cnn_dpcs)
+if FIGDIR:
+    os.makedirs(FIGDIR, exist_ok=True)
+    for k, f in figs.items():
+        f.savefig(os.path.join(FIGDIR, f'12_dstrf_{k}.png'), dpi=150)
+    print(f'figures saved in {FIGDIR}')
+else:
+    plt.show()
+# [AGENT EDIT END]

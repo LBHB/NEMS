@@ -361,6 +361,17 @@ class ShortTermPlasticity(Layer):
         return ShortTermPlasticity(shape=shape, **kwargs)
         # [AGENT EDIT END]
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: keyword options for Layer.label / long_label | date: 2026-12-20]
+    def keyword_options(self, long=False):
+        """Options in `stp` keyword form: u{u_max} when u_max is not the
+        default 0.2 (decimals as 'd', eg u0d5)."""
+        opts = []
+        u_max = getattr(self, 'u_max', 0.2)
+        if u_max != 0.2:
+            opts.append('u' + f'{u_max:g}'.replace('.', 'd'))
+        return opts + super().keyword_options(long=long)
+    # [AGENT EDIT END]
+
     def as_tensorflow_layer(self, **kwargs):
 
         """

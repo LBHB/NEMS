@@ -1,9 +1,16 @@
 """
 Tools for projecting stimuli into AC model space
+
+.. deprecated:: 2026-12
+    Use ACNet instead: ``nems.models.load_acnet()`` then
+    ``model.get_embeddings(wav_path or (waveform, fs))`` (tutorials 14 and 17).
+    This module is kept so older analyses can be reproduced.
 """
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: deprecate in favor of ACNet | date: 2026-12-20]
 
 import os
 import re
+import warnings
 import json
 import inspect
 from functools import partialmethod
@@ -24,6 +31,13 @@ from nems.tools.demo_data.file_management import download_models, model_files
 
 dir_path = os.path.dirname(os.path.abspath(__file__))
 model_path = os.path.join(dir_path,'demo_data','saved_models')
+
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: deprecate in favor of ACNet | date: 2026-12-20]
+def _deprecated(name):
+    warnings.warn(f"nems.tools.mapping.{name} is deprecated; use ACNet "
+                  "(nems.models.load_acnet().get_embeddings(...)) instead.",
+                  FutureWarning, stacklevel=3)
+
 
 def dlog(x, offset):
     """
@@ -59,6 +73,7 @@ def load_mapping_model(name=None, modelname=None, version=1):
              allow projection of arbitrary waveforms into the semi-final (bottleneck)
              layer of the model
     """
+    _deprecated('load_mapping_model')  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: deprecate in favor of ACNet | date: 2026-12-20]
     if (name is None) and (modelname is None):
         name='CNN-32'
         # maps to 'gtgram.fs100.ch32.pop-loadpop-norm.l1-popev_wc.32x1x70.g-fir.15x1x70-relu.70.o.s-wc.70x1x90-fir.10x1x90-relu.90.o.s-wc.90x120-relu.120.o.s-wc.120xR-dexp.R_lite.tf.init.lr1e3.t3.es20.rb10-lite.tf.lr1e4.json'
@@ -133,6 +148,7 @@ def project(modelspec, wavfilename=None, w=None, fs=None,
         T x channel projection of input wav. Optional second output is
         figure handle if verbose=True
     """
+    _deprecated('project')  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: deprecate in favor of ACNet | date: 2026-12-20]
     f_min = 200
     f_max = 20000
     if (w is not None) & (fs is not None):

@@ -220,7 +220,8 @@ print(f'dSTRF at {len(t_idx)} time points, D={D}, warm-up {WARMUP}')
 
 dstrf = stp.dstrf(X_est, D=D, warmup=WARMUP, out_channels=units, t_indexes=t_idx, reset_backend=True)
 # (unit, time point, chan, lag) -> dPCs (unit, pc, chan, lag); lag order oldest first
-pcs, pc_mag = compute_dpcs(dstrf['input'], pc_count=max(N_PC, 5), flip_sign=False)
+# pc_var: fraction of each unit's dSTRF variance along each dPC
+pcs, pc_mag, pc_var = compute_dpcs(dstrf['input'], pc_count=max(N_PC, 5), flip_sign=False, return_var=True)
 
 # Sign each dPC so the fit stimulus projected onto it correlates positively with
 # the unit's response. PCA signs are arbitrary; this makes red mean "more spikes".
@@ -236,13 +237,12 @@ ssrf = [compute_ssrf(X_est, pred_est[:, u], pcs[j], pairs=pairs) for j, u in enu
 
 strf = ln_strf(ln) * sd[None, :, None]
 dpc = pcs[..., ::-1] * sd[None, None, :, None]           # lag 0 first
-var_frac = pc_mag / pc_mag.sum(axis=0, keepdims=True)
 
 n_col = 1 + N_PC + len(pairs)
 fig, ax = plt.subplots(len(units), n_col, figsize=(1.6 * n_col + .5, 1.3 * len(units)), squeeze=False)
 for j, u in enumerate(units):
     panels = [('LN STRF', strf[u], '')] + \
-             [(f'STP dPC{p + 1}', dpc[j, p], f'{var_frac[p, j]:.2f}') for p in range(N_PC)]
+             [(f'STP dPC{p + 1}', dpc[j, p], f'{pc_var[p, j]:.2f}') for p in range(N_PC)]
     for c, (name, k, txt) in enumerate(panels):
         a = ax[j, c]
         mx = np.abs(k).max()

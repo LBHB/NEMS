@@ -71,7 +71,7 @@ fit, then refine with a lower learning rate.
 | `09_preprocessing.py` | est/val splits, jackknife |
 | `10_new_layers_pt1.py` | writing a new Layer |
 | `11_diagnosing_fits.py` | fit debugger |
-| `12_auditory_dstrf.py` | dSTRF / dPC analysis of a CNN |
+| `12_auditory_dstrf.py` | one neuron, LN vs small CNN: predicted vs actual PSTH, dSTRFs, dPCs (`pc_var`, response-signed), 1-D dPC tuning with TSI (`dpc_marginals`), SSRF; a few min on CPU <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: tutorial 12 rewrite | date: 2026-12-20] --> |
 | `13_state.py` | state-dependent models (StateGain) |
 | `14_*`, `15_*`, `16_*` | manifold projection, small NN / CNN toy examples |
 | `17_acnet_embeddings.py` | pretrained ACNet front end |

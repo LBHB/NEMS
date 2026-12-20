@@ -32,7 +32,7 @@ plt.rcParams.update(params)
 from .model import (
     plot_model, plot_model_outputs, plot_layer, simple_strf, plot_strf, 
     input_heatmap, plot_nl, plot_model_list, plot_dstrf, plot_data, 
-    plot_predictions, plot_dpcs, plot_dpcs_comparison,
+    plot_predictions, plot_dpcs,
     plot_model_diagram,  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: Model.plot_diagram | date: 2026-12-19]
 )
 from .layers import stp_input_output
