@@ -1,11 +1,8 @@
-"""Demonstrates several preprocessing utilities.
-NOTE: This script may not actually work yet!
-"""
+"""Demonstrates a state-dependent model (StateGain) fit with scipy and TF."""
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: docstring was copied from tutorial 09; unused imports | date: 2026-12-20]
 import numpy as np
 import matplotlib.pyplot as plt
 
-from nems.preprocessing import (
-    indices_by_fraction, split_at_indices, JackknifeIterator)
 from nems import Model
 from nems.layers import LevelShift, WeightChannels, StateGain
 from nems.metrics import correlation

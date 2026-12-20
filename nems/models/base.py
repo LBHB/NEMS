@@ -530,6 +530,11 @@ class Model:
 
         if not return_full_data:
             out = data.outputs
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: outputs that from_keywords named only so each layer is addressable (2026-09-25) made predict() return a dict of every layer's output; leave them out here | date: 2026-12-20]
+            auto = {l.output for l in self.layers if getattr(l, '_auto_output', False)}
+            if auto and any(k not in auto for k in out):
+                out = {k: v for k, v in out.items() if k not in auto}
+            # [AGENT EDIT END]
             if len(out) == 1:
                 out = list(out.values())[0]
             elif self.output_name is not None:
@@ -1973,6 +1978,7 @@ class Model:
                 # [AGENT EDIT START | agent: claude | user: svd | reason: name every intermediate layer's output (not just ones renamed above for a keyword clash), so each layer is individually addressable by name -- e.g. by TensorFlowBackend.evaluate_all_layers(), which looks up each layer's saved output by this key and silently skipped layers where it was still None | date: 2026-09-25]
                 if (layers[i].output is None) & (i < len(keywords) - 1):
                     layers[i].output = layers[i].name
+                    layers[i]._auto_output = True  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: predict() skips auto-named outputs; saved with the layer's attributes | date: 2026-12-20]
                 # [AGENT EDIT END]
             return cls(layers=layers)
 

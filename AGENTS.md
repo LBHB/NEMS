@@ -17,6 +17,7 @@ matches its description.
 | `nems-components` | understanding `Model` / subclasses, `Layer` / `Phi` / `Parameter`, keywords, and data shapes |
 | `nems-new-layer` | writing or modifying a `Layer` subclass and registering its keyword |
 | `nems-getting-started` | first model fits from the demo data and `tutorials/` scripts (scipy and TF backends) |
+| `nems-fitting` | backends and fitter options, data shapes / batch_size, staged fits, freezing, random restarts, the LBHB recipe (`fit_LBHB`), jackknife, common fit problems |  <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: fitting skill | date: 2026-12-20] -->
 | `nems-subspace` | dSTRFs, dPCs (subspace filters), projecting a stimulus onto them, and SSRFs (`nems.tools.dstrf`) |  <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: subspace skill | date: 2026-12-20] -->
 | `nems-visualization` | plotting STRFs, STRF tuning (nonparametric, Gabor), predicted vs actual PSTHs, dPCs, SSRFs, model diagrams |  <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: visualization skill | date: 2026-12-20] -->
 

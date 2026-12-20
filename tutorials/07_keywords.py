@@ -88,19 +88,13 @@ def from_keyword(keyword):
     # Now that we have a create instance of a layer, we can apply some new conditions or changes.
     # Here we are deciding that our new conditions are wcd.18x2.a.b would become a layer with inputs
     # labeled a and outputs labeled b
-    kwargs = {}
-    if not options[2] and not options[3]:
-        raise AttributeError('WDC requires 2 additional variables to name inputs/outputs')
-    if options[2]:
-        kwargs['input_name'] = options[2]
-    if options[3]:
-        kwargs['output_name'] = options[3]
-    
-    layer_instance.input = kwargs['input_name']
-    layer_instance.output = kwargs['output_name']
-
+    # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: check the option count; drop the WeightChannels.from_keyword2 monkeypatch | date: 2026-12-20]
+    if len(options) < 4:
+        raise ValueError('wcd needs two extra options naming the input and output, eg wcd.18x2.a.b')
+    layer_instance.input = options[2]
+    layer_instance.output = options[3]
     return layer_instance
-WeightChannels.from_keyword2 = from_keyword
+
     
 test = Model.from_keywords('wcd.18x2.a.b')
 print(f"Our input name is {test.layers[0].input}, and output is {test.layers[0].output}")
@@ -110,5 +104,5 @@ test = Model.from_keywords('wcd.18x2.IHateInputs.ILoveOutputs')
 print(f"Our input name is {test.layers[0].input}, and output is {test.layers[0].output}")
 
 # Specify layer options using keywords. The following are equivalent.
-keyword_model.add_layers('wc.4x18.g')
-traditional_model.add_layers(WeightChannelsGaussian(shape=(4,18)))
+gaussian_kw = Model.from_keywords('wc.18x4.g')  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: separate models; appending wc.4x18 after dexp.1 made a shape mismatch | date: 2026-12-20]
+gaussian_cls = Model(layers=[WeightChannelsGaussian(shape=(18, 4))])

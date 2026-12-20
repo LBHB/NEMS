@@ -6,22 +6,7 @@ from nems import Model
 from nems.layers import WeightChannels, FiniteImpulseResponse, RectifiedLinear, STRF
 from nems import visualization
 from nems.metrics import correlation
-from nems.models.LN import LN_plot_strf
-import tensorflow as tf
-
-# Check if eager execution is enabled
-if tf.executing_eagerly():
-    print("Eager execution is enabled.")
-else:
-    print("Eager execution is disabled.")
-
-# Function to get STRF from a LN model
-def get_strf(ln_mdl, channels=None):
-    wc = ln_mdl.layers[0].coefficients
-    fir = ln_mdl.layers[1].coefficients
-    strf = wc @ fir.T
-
-    return strf
+from nems.visualization.model import simple_strf  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: use simple_strf instead of a local get_strf + LN_plot_strf; drop TF eager-mode check | date: 2026-12-20]
 
 ###########################
 # Setting up Demo Data with specific cells
@@ -77,7 +62,7 @@ cnn.add_layers(
 ln_model = Model(name=f"{cellid}-Rank3LNSTRF-3Layer")
 ln_model.add_layers(
     WeightChannels(shape=(18, 3)),  # 18 spectral channels->3 composite channels
-    FiniteImpulseResponse(shape=(10, 3)),  # 15 taps, 1 spectral channels
+    FiniteImpulseResponse(shape=(10, 3)),  # 10 taps, 3 channels
     RectifiedLinear(shape=(1,), no_shift=False, no_offset=False)           # static nonlinearity, 1 output
 )
 
@@ -125,10 +110,7 @@ pred_cnn = fitted_cnn.predict(spectrogram_test)
 visualization.plot_predictions({'ln prediction':pred_ln, 'cnn prediction':pred_cnn}, spectrogram_test, response_test, correlation=True)
 
 # Plot STRF and nonlinearity
-fig, ax = plt.subplots(1, 2, figsize=(7, 3))
-LN_plot_strf(fitted_ln, ax=ax[0], strf=get_strf(fitted_ln))
-visualization.plot_nl(fitted_ln.layers[-1], ax=ax[1], range=(-1, 1))
-fig.tight_layout()
+simple_strf(fitted_ln, fir_idx=1, wc_idx=0, fs=100)
 
 # new self-contained LN model
 # from nems.models import LN

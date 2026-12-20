@@ -380,7 +380,8 @@ def plot_model(model, input, target=None, target_name=None, n=None,
     if target is not None:
         final_len = target.shape[0]
     else:
-        output = model.predict(input)['output']
+        output = model.predict(input)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: predict returns an array for single-output models | date: 2026-12-20]
+        output = output['output'] if isinstance(output, dict) else output
         final_len = output.shape[0]
 
     iterator = enumerate(zip(layers, parmaxes, subaxes[1:], layer_info))
@@ -463,7 +464,7 @@ def plot_model(model, input, target=None, target_name=None, n=None,
     if plot_input:
         ax = subaxes[0]
         if isinstance(input, dict):
-            _input = input['input']
+            _input = input.get('input', next(iter(input.values())))  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: named inputs without an 'input' key (tutorial 06): show the first | date: 2026-12-20]
         else:
             _input = input
 
@@ -472,7 +473,7 @@ def plot_model(model, input, target=None, target_name=None, n=None,
         if (len(_input.shape)>1) & (_input.shape[1]>1):
             ax.imshow(_input.T, origin='lower', aspect='auto', interpolation='none', cmap='gray_r')
         else:
-            ax.plot(input)
+            ax.plot(_input)
 
         if show_titles:
             compact_label(ax, 'input')
@@ -694,8 +695,15 @@ def plot_layer(output, max_lines=5, fig=None, ax=None, cmap='gray_r',
             # TODO: Do something more useful here.
             print("Too many dimensions to plot")
         elif len(all_outputs)<=max_lines:
-            for output in all_outputs:
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: one label per line; matplotlib >= 3.9 rejects a list label for a single line | date: 2026-12-20]
+            labels = plot_kwargs.pop('label', None)
+            for i, output in enumerate(all_outputs):
+                if isinstance(labels, (list, tuple)):
+                    plot_kwargs['label'] = labels[i] if i < len(labels) else None
+                elif labels is not None:
+                    plot_kwargs['label'] = labels
                 ax.plot(output, **plot_kwargs)
+            # [AGENT EDIT END]
         else:
             all_outputs = np.reshape(output, (output.shape[0],-1))
             ax.imshow(all_outputs.T, origin='lower', interpolation='none', aspect='auto', cmap=cmap)

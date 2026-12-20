@@ -1,7 +1,6 @@
 """Get ACNet manifold embeddings from a wav file, a waveform, or a gtg.
 
-Demonstrates `nems.models.ACNet` (see project memory `project_acnet_in_nems`
-for how this port came to be) loaded with the real released weights, then
+Demonstrates `nems.models.ACNet` loaded with the real released weights, then
 `model.get_embeddings(...)` on all three input kinds it accepts. You never
 pass a `compress` argument to `get_embeddings` -- the model's own first
 layer (built with `compress='log10x'`, the released checkpoint's actual
@@ -38,17 +37,13 @@ SAVE_FIGURE = False
 ########################################################
 # Build the model and load the real released weights.
 #
-# load_acnet(version='v1') builds an ACNet and loads the released, trained
+# load_acnet(version='v1.0') builds an ACNet and loads the released, trained
 # weights into it -- a freshly-constructed ACNet() alone has random weights,
-# fine for testing shapes, useless for actual embeddings. Where that npz
-# lives is load_acnet's own concern, not something you need to know; the
-# npz itself is produced once, outside NEMS (NEMS itself never imports
-# torch), by:
-#   conda activate ptn  # or any env with a working torch -- NOT acnet_v1,
-#                        # see project_acnet_in_nems memory for why
-#   python ACNet_v1/data/export_acnet_v1_weights.py
-# version='v2' (compress=None -- no compression beyond the standard nems
-# gtgram) isn't trained/released yet -- raises NotImplementedError.
+# fine for testing shapes, useless for actual embeddings. The weights ship
+# with nems (exported from the torch checkpoints; nems never imports torch).
+# Other versions: 'v2.0' (sqrt compression, longer receptive field) and
+# 'v2.1' (81 sites); see the load_acnet docstring.
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: removed stale v2 note and references to private agent memory | date: 2026-12-20]
 ########################################################
 # model = load_acnet(version='v1')
 model = load_acnet()  # default = v1

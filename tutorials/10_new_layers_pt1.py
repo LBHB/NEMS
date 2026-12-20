@@ -82,6 +82,6 @@ model = Model('decay')
 
 fitted_model = model.fit(input=input, target=target, fitter_options=fitter_options)
 
-predicted_model = model.predict(input=target)
+prediction = fitted_model.predict(input)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: predicted the target with the unfit model | date: 2026-12-20]
 
 fitted_model.plot(input=input, target=target)

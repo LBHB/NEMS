@@ -7,10 +7,10 @@ from nems import Model
 from nems.layers import WeightChannels, FIR, DoubleExponential
 # Creating fake data, see "1_simple_fit" tutorial for more information
 input = np.random.rand(1000, 18)  # 18-channel spectrogram stimulus
-target = np.stack(input[:, :5])   # PSTH response of a single neuron
+target = input[:, :1] + input[:, 1:2]   # PSTH response of a single neuron  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: was 5 channels for a 1-output model | date: 2026-12-20]
 
 # Options parameters for demonstration, see more at: scipy.optimize.minimize
-initialization = {'options': {'ftol': 1e3, 'maxiter': 10}}
+initialization = {'options': {'ftol': 1e-3, 'maxiter': 10}}  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: ftol 1e3/1e4 were typos for 1e-3/1e-5 (coarse, then finer) | date: 2026-12-20]
 model = Model()
 model.add_layers(
     WeightChannels(shape=(18,4), name='wc'),
@@ -37,10 +37,10 @@ model.freeze_layers('wc', 'fir')
 # permanent (always untrainable), and total parameter values for each layer.
 print(f'Parameters for first fit: {model.parameter_info}\n')
 
-# Fit the model again, using the previous fit as a starting point.
+# Fit with wc and fir frozen: only dexp's parameters change.
 model = model.fit(input=input, target=target, fitter_options=initialization)
 
-# Plot our model after the second fit
+# Plot our model after the first fit
 model.plot(input, target)
 
 
@@ -81,7 +81,7 @@ print(f'\nParameters for final fit:\n{model.parameter_info}\n')
 
 # Now perform a final fit of all parameters simultaneously, using a finer
 # optimization tolerance.
-final_fit = {'options': {'ftol': 1e4, 'maxiter': 10}}
+final_fit = {'options': {'ftol': 1e-5, 'maxiter': 10}}
 model = model.fit(input=input, target=target, fitter_options=final_fit)
 
 # Plot model after final fit

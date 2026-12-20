@@ -1119,7 +1119,8 @@ class Layer:
         """
 
         skip_attrs = ['input', 'output', 'initial_priors', 'initial_bounds', 'shape', '_name', 'default_name', 'model', 'parameters',
-                      'data_map', '_skip_nonlinearity', '_unfrozen_parameters', '_inplace_ok']
+                      'data_map', '_skip_nonlinearity', '_unfrozen_parameters', '_inplace_ok',
+                      '_auto_output']  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: keep Model.from_keywords' auto-named-output flag across save/load (not an __init__ kwarg) | date: 2026-12-20]
         all_attrs = list(self.__dict__.keys())
         save_attrs = [i for i in all_attrs if i not in skip_attrs]
         data = {
@@ -1129,7 +1130,8 @@ class Layer:
                 'bounds': self.bounds, 'name': self.name, 'shape': self.shape,
             },
             'attributes': {k: getattr(self, k) for k in save_attrs},
-            'class_name': type(self).__name__
+            'class_name': type(self).__name__,
+            'auto_output': getattr(self, '_auto_output', False),  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: keep Model.from_keywords' auto-named-output flag across save/load (not an __init__ kwarg) | date: 2026-12-20]
             }
 
         return data
@@ -1162,6 +1164,8 @@ class Layer:
             layer = subclass.from_json()
         else:
             layer = subclass(**json['attributes'], **json['kwargs'])
+        if json.get('auto_output', False):  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: keep Model.from_keywords' auto-named-output flag across save/load (not an __init__ kwarg) | date: 2026-12-20]
+            layer._auto_output = True
             #for k, v in json['attributes'].items():
             #    setattr(layer, k, v)
 

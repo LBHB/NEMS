@@ -69,7 +69,6 @@ R_MIN = 0.3           # or set EXAMPLE_UNITS to a list of unit indices
 EXAMPLE_UNITS = None
 FS = 100
 FIGDIR = os.environ.get('NEMS_TUTORIAL_FIGDIR')  # if set, save figures there instead of showing them
-FIGDIR = None  # if set, save figures there instead of showing them
 
 ########################################################
 # Data

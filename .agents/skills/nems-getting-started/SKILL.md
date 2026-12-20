@@ -73,17 +73,25 @@ fit, then refine with a lower learning rate.
 | `11_diagnosing_fits.py` | fit debugger |
 | `12_auditory_dstrf.py` | one neuron, LN vs small CNN: predicted vs actual PSTH, dSTRFs, dPCs (`pc_var`, response-signed), 1-D dPC tuning with TSI (`dpc_marginals`), SSRF; a few min on CPU <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: tutorial 12 rewrite | date: 2026-12-20] --> |
 | `13_state.py` | state-dependent models (StateGain) |
-| `14_*`, `15_*`, `16_*` | manifold projection, small NN / CNN toy examples |
+| `14_manifold_projection.py` | project a sound into the ACNet manifold (`load_acnet().get_embeddings`) |
+| `15_nn_simple.py` (+ `.ipynb`) | LN vs a small 2-layer network on synthetic data with a 2nd-order term |
 | `17_acnet_embeddings.py` | pretrained ACNet front end |
 | `18_ln_stp_population_fit.py` | population LN vs LN+STP (`stp.u2`) on 55 cells: test r scatter, LN STRF vs STP dPCs (dSTRF warm-up) and SSRFs (`nems.tools.dstrf.compute_ssrf` / `plot_ssrf`), TF; model block diagrams (`Model.plot_diagram`), STP u vs tau and per-unit net u, tau; ~15 min on a GPU <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: tutorial 18 | date: 2026-12-18] --> |
 
-Some tutorials are marked "may not actually work yet". **TODO:** run each tutorial headless
-(`MPLBACKEND=Agg`) and record which ones pass, and their runtime on CPU and GPU.
+<!-- [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: record headless test run of all tutorials | date: 2026-12-20] -->
+All tutorials ran headless (`MPLBACKEND=Agg`) on 2026-12-20, on a workstation with a GPU:
+under 10 s for 01, 06-11, 13, 14, 17; about 30-60 s for 02, 03, 05, 15; ~1.5 min for 12;
+~5 min for 04 (five scipy fits); ~15 min for 18. Fits on synthetic data with `maxiter` 2-10
+(01, 06, 08) report "Fit successful: False" because they stop at the iteration limit, which is
+expected. `tutorials/tests/` holds developer test scripts (STRF layer, keras "canned" fit), not
+tutorials.
+<!-- [AGENT EDIT END] -->
 
 ## 5. Tips
 - Interactive figures: `plt.ion()` or set `backend: Qt5Agg` / `interactive: True` in matplotlibrc.
 - Quick toy fits: scipy `fitter_options={'options': {'maxiter': 2, 'ftol': 1e-2}}`.
 - If TF fits are slow, check the GPU is in use (`nems-install` skill, `scripts/check_gpu.py`).
+- Fit options, staged fits, random restarts and the LBHB recipe: `nems-fitting` skill.  <!-- [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: link fitting skill | date: 2026-12-20] -->
 
 ## TODO (expand this stub)
 - Fitting your own data: from a (T, N) array, and from a `Recording`
