@@ -1964,6 +1964,22 @@ class HRTFGainLayerMLP(Layer):
         return HRTFGainLayerMLPTF(self, **kwargs)
 
 
+# [AGENT EDIT START | agent: claude | user: wingertj | reason: prior target at arbitrary azimuths for HRTFGainLayerMLPReg reg_az_jitter | date: 2026-12-07]
+def interp_circular_table(table, az_rad):
+    """Linear interpolation, circular in azimuth, of a TensorFlow table (n_az, ...) whose rows are uniform azimuths
+    from -pi (row 0) in steps of 2*pi/n_az. az_rad: (m,) radians, any range. Returns (m, ...)."""
+    import tensorflow as tf
+    n = tf.shape(table)[0]
+    pos = (az_rad + 3.14159265359) / (2 * 3.14159265359) * tf.cast(n, az_rad.dtype)
+    i0 = tf.floor(pos)
+    w = pos - i0
+    i0 = tf.math.floormod(tf.cast(i0, tf.int32), n)
+    i1 = tf.math.floormod(i0 + 1, n)
+    w = tf.reshape(tf.cast(w, table.dtype), tf.concat([[-1], tf.ones([tf.rank(table) - 1], tf.int32)], axis=0))
+    return (1 - w) * tf.gather(table, i0, axis=0) + w * tf.gather(table, i1, axis=0)
+# [AGENT EDIT END]
+
+
 class HRTFGainLayerMLPReg(Layer):
     """
     Calculates pure spatial HRTF gains from sin/cos encoded angles using a 3-layer MLP,
@@ -2008,13 +2024,27 @@ class HRTFGainLayerMLPReg(Layer):
         Pre-computed generic HRTF table with shape (az_samples, freq_bins, 2).
         If provided, this is used directly instead of loading from ferret data.
     """
+    # [AGENT EDIT START | agent: claude | user: wingertj | reason: class defaults of the optional random regularizer azimuths | date: 2026-12-07]
+    reg_az_jitter = False
+    REG_DENSE_AZ = 720   # azimuths of the dense generic table used with reg_az_jitter (0.5 degree steps)
+    # [AGENT EDIT END]
+
     def __init__(self, hidden_units=(32, 16, 8), output_scale=20.0, output_bias=-10.0,
                  num_sources=2, hrtf_regularization=None, az_samples=36,
                  freq_centers=None, generic_hrtf_params=None, generic_hrtf_table=None,
                  reg_config=None,  # Ignored - for backwards compatibility with saved models
                  output_layout='interleaved',  # [AGENT EDIT | agent: claude | user: wingertj | reason: ear layout, see below | date: 2026-11-02]
+                 reg_az_jitter=None,  # [AGENT EDIT | agent: claude | user: wingertj | reason: optional random azimuths for the regularizers, see below | date: 2026-12-07]
                  **kwargs):
         require_shape(self, kwargs, minimum_ndim=2)  # (freq_bins, ears)
+
+        # [AGENT EDIT START | agent: claude | user: wingertj | reason: the regularizers sampled the MLP on a fixed grid of az_samples azimuths; a large MLP then meets the prior at those azimuths and ripples between them (measured 2026-12-07). Opt-in: draw the azimuths at random inside each grid cell on every call | date: 2026-12-07]
+        # reg_az_jitter True: on every call each of the az_samples regularizer azimuths is drawn uniformly inside its
+        # own 360/az_samples degree cell, and the prior target is read from a dense generic table (REG_DENSE_AZ
+        # azimuths, linear interpolation). Off unless asked for; a model without it saves no extra attribute.
+        if reg_az_jitter is not None:
+            self.reg_az_jitter = bool(reg_az_jitter)
+        # [AGENT EDIT END]
 
         # [AGENT EDIT START | agent: claude | user: wingertj | reason: ear layout of the MLP output, read by the regularizers and the prior; 'blocked' = [L f0..fN | R f0..fN] per source, as ApplyHRTFGainLayer reads it; 'interleaved' = [f0 L, f0 R, ...], the default and the layout of models saved before 2026-11-02 | date: 2026-11-02]
         if output_layout not in ('interleaved', 'blocked'):
@@ -2076,7 +2106,7 @@ class HRTFGainLayerMLPReg(Layer):
         if not _had_parameters:
             self.parameters.sample(inplace=True)
 
-    def _load_generic_hrtf(self, f_min, f_max):
+    def _load_generic_hrtf(self, f_min, f_max, az_samples=None):  # [AGENT EDIT | agent: claude | user: wingertj | reason: az_samples: number of uniform azimuths, default self.az_samples (dense table for reg_az_jitter) | date: 2026-12-07]
         """
         Load generic ferret HRTF and sample at uniform azimuths.
 
@@ -2105,7 +2135,7 @@ class HRTFGainLayerMLPReg(Layer):
         f_right = interpolate.interp1d(A, R0, axis=1, kind='linear', fill_value='extrapolate')
 
         # Sample at uniform azimuths (same as used for regularization)
-        az_deg = np.linspace(-180, 180, self.az_samples, endpoint=False)
+        az_deg = np.linspace(-180, 180, self.az_samples if az_samples is None else az_samples, endpoint=False)
 
         # Interpolate HRTF at these azimuths
         L_interp = f_left(az_deg)  # (freq_bins, az_samples)
@@ -2249,6 +2279,19 @@ class HRTFGainLayerMLPReg(Layer):
         freq_centers = self.freq_centers
         generic_hrtf_table = self.generic_hrtf_table  # Pre-computed generic HRTF for prior regularization
         output_layout = self.output_layout  # [AGENT EDIT | agent: claude | user: wingertj | reason: ear layout read by the regularizers | date: 2026-11-02]
+        # [AGENT EDIT START | agent: claude | user: wingertj | reason: optional random regularizer azimuths: dense generic table for the prior | date: 2026-12-07]
+        reg_az_jitter = self.reg_az_jitter
+        generic_dense = None
+        if reg_az_jitter:
+            if reg_config['symmetry'] > 0 or reg_config['ild_frontal'] > 0:
+                raise ValueError('reg_az_jitter: the symmetry and ild_frontal terms need the fixed azimuth grid')
+            if reg_config['hrtf_prior'] > 0:
+                if self.generic_hrtf_params is None:
+                    raise ValueError('reg_az_jitter with hrtf_prior needs generic_hrtf_params (f_min, f_max)')
+                generic_dense = self._load_generic_hrtf(self.generic_hrtf_params.get('f_min', 200),
+                                                        self.generic_hrtf_params.get('f_max', 20000),
+                                                        az_samples=self.REG_DENSE_AZ)
+        # [AGENT EDIT END]
 
         # Keras 3 removed Layer.add_metric(); metrics must instead be created
         # as persistent trackers during build()/__init__() and updated via
@@ -2326,6 +2369,10 @@ class HRTFGainLayerMLPReg(Layer):
                 # Sample MLP at uniform azimuths to get implicit HRTF table
                 # az_samples uniform angles from -pi to pi (endpoint=False for circular continuity)
                 az_rad = tf.linspace(-3.14159265359, 3.14159265359, az_samples + 1)[:-1]
+                # [AGENT EDIT START | agent: claude | user: wingertj | reason: reg_az_jitter: each azimuth drawn uniformly inside its own grid cell, new draw on every call | date: 2026-12-07]
+                if reg_az_jitter:
+                    az_rad = az_rad + tf.random.uniform([az_samples]) * (2 * 3.14159265359 / az_samples)
+                # [AGENT EDIT END]
                 sin_az = tf.sin(az_rad)
                 cos_az = tf.cos(az_rad)
 
@@ -2428,10 +2475,14 @@ class HRTFGainLayerMLPReg(Layer):
                     self._reg_metrics['range'].update_state(loss_range_raw)
 
                 # 7. HRTF prior: penalize divergence from generic/measured HRTF
-                if reg_config['hrtf_prior'] > 0 and generic_hrtf_table is not None:
+                if reg_config['hrtf_prior'] > 0 and (generic_hrtf_table is not None or generic_dense is not None):  # [AGENT EDIT | agent: claude | user: wingertj | reason: the jitter path reads the dense table | date: 2026-12-07]
                     # generic_hrtf_table shape: (az_samples, freq_bins, 2)
                     # hrtf_table shape: (az_samples, freq_bins, ears)
-                    generic_hrtf_tf = tf.constant(generic_hrtf_table, dtype=tf.float32)
+                    generic_hrtf_tf = None if generic_hrtf_table is None else tf.constant(generic_hrtf_table, dtype=tf.float32)
+                    # [AGENT EDIT START | agent: claude | user: wingertj | reason: reg_az_jitter: prior target at the drawn azimuths, linear interpolation of the dense generic table (circular) | date: 2026-12-07]
+                    if reg_az_jitter:
+                        generic_hrtf_tf = interp_circular_table(tf.constant(generic_dense, dtype=tf.float32), az_rad)
+                    # [AGENT EDIT END]
                     prior_error = hrtf_table - generic_hrtf_tf
                     loss_prior_raw = tf.reduce_mean(tf.square(prior_error))
                     loss_prior = reg_config['hrtf_prior'] * loss_prior_raw

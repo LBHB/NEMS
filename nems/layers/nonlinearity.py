@@ -209,6 +209,28 @@ class LevelShift(StaticNonlinearity):
 class DoubleExponential(StaticNonlinearity):
     """Apply a double-exponential sigmoid to input(s): b + a*exp(-exp(-exp(k)*(x+s)))."""
 
+    # [AGENT EDIT START | agent: claude | user: wingertj | reason: optional NaN guard: cap the inner exponent in the TensorFlow graph, off by default | date: 2026-12-06]
+    # No cap unless asked for. Class default, so a model without a cap saves no extra attribute.
+    max_exponent = None
+
+    def __init__(self, max_exponent=None, **kwargs):
+        """
+        Parameters
+        ----------
+        max_exponent : float, optional
+            Cap on the inner exponent z = -exp(kappa)*(input+shift) in the TensorFlow graph. Default None: no cap,
+            the layer computes exactly what it did before this option existed.
+            Why set it: exp(z) overflows float32 at z > 88.7; the gradient is then 0 * inf = NaN, also for bins a
+            NaN-masked loss ignores, and one NaN gradient poisons every weight of the model. A cap of 20 does not
+            change the output (exp(-exp(20)) is exactly 0 in float32 and float64, as for any larger z); past the
+            cap the gradient is 0, the value the uncapped function has there.
+            A set value is saved with the model, so loading that model needs a NEMS version with this option.
+        """
+        super().__init__(**kwargs)
+        if max_exponent is not None:
+            self.max_exponent = float(max_exponent)
+    # [AGENT EDIT END]
+
     def initial_parameters(self):
         """Get initial values for `DoubleExponential.parameters`.
         
@@ -306,11 +328,17 @@ class DoubleExponential(StaticNonlinearity):
         if self._skip_nonlinearity:
             return super().as_tensorflow_layer(**kwargs)
         else:
+            max_exponent = self.max_exponent  # [AGENT EDIT | agent: claude | user: wingertj | reason: NaN guard, python float captured in the closure | date: 2026-12-06]
+
             class DoubleExponentialTF(NemsKerasLayer):
                 def call(self, inputs):
                     # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: when u=-exp(kappa)*(x+shift) is large, exp(u) overflows to inf; the output is still finite (exp(-inf)=0) but d/d(x, shift, kappa) = exp(u)*exp(-exp(u)) = inf*0 = NaN, which poisoned every upstream weight mid-fit (batch 341 ARM fits). Capping u at 50 leaves the output unchanged (exp(-exp(50)) is already exactly 0 in float32/float64) and makes that gradient 0 instead of NaN | date: 2026-10-06]
                     u = -tf.math.exp(self.kappa) * (inputs + self.shift)
                     u = tf.minimum(u, tf.constant(50, dtype=u.dtype))
+                    # [AGENT EDIT START | agent: claude | user: wingertj | reason: optional tighter cap on the inner exponent (max_exponent), applied after the lab's fixed cap of 50; merged 2026-12-20 | date: 2026-12-20]
+                    if max_exponent is not None:
+                        u = tf.math.minimum(u, max_exponent)
+                    # [AGENT EDIT END]
                     exp = tf.math.exp(-tf.math.exp(u))
                     # [AGENT EDIT END]
                     return self.base + self.amplitude * exp
