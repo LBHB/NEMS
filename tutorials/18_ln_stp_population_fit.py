@@ -277,9 +277,7 @@ figs['strf_dpc'] = fig
 # per bin is u x input), so each channel's u is scaled by its mean input,
 # u_in = u x mean(x_k): the fraction released per bin at the average drive.
 # (On the demo fit, scaling by input SD instead ranks units identically.)
-# Two summaries per unit:
-#   mean: sum_k |w| u_in / sum_k |w|             (weighted average; used below)
-#   rms:  sqrt(sum_k (w u_in)^2 / sum_k w^2)     (rms of weight x u_in, sign-free)
+# Net u per unit is the weighted average sum_k |w| u_in / sum_k |w|.
 # Net tau is weighted by |w| x u_in, so channels without depression (u near its
 # lower bound, where tau has no effect) do not count.
 u_, tau_ = [np.abs(np.ravel(p)) for p in stp.layers[1].get_parameter_values('u', 'tau')]
@@ -292,14 +290,13 @@ W[~live] = 0
 A = np.abs(W)
 u_in = u_ * x_stp.mean(axis=0)
 u_net = (A * u_in[:, None]).sum(0) / A.sum(0)
-u_rms = np.sqrt(((W * u_in[:, None]) ** 2).sum(0) / (W ** 2).sum(0))
 Au = A * u_in[:, None]
 tau_net = (Au * tau_ms[:, None]).sum(0) / Au.sum(0)
 gain = r_stp - r_ln
 print(f'STP channels with input: {live.sum()} of {len(live)}; '
       f'u at lower bound (< 1e-4): {(u_[live] < 1e-4).sum()}')
 
-fig, ax = plt.subplots(1, 3, figsize=(10, 3))
+fig, ax = plt.subplots(1, 2, figsize=(7, 3))
 imp = A.sum(axis=1)
 ax[0].scatter(tau_ms[live], u_[live], s=5 + 60 * imp[live] / imp.max(), c='k', alpha=.6)
 ax[0].set(xscale='log', yscale='log', xlabel='tau (ms)', ylabel='u',
@@ -307,11 +304,6 @@ ax[0].set(xscale='log', yscale='log', xlabel='tau (ms)', ylabel='u',
 sc = ax[1].scatter(tau_net, u_net, c=gain, cmap='viridis', s=18)
 fig.colorbar(sc, ax=ax[1], label='r LN+STP - r LN')
 ax[1].set(xlabel='net tau (ms)', ylabel='net u x input', title='units: |w|-weighted mean')
-ax[2].scatter(u_net, u_rms, s=12, c='k')
-lim = [0, max(u_net.max(), u_rms.max()) * 1.05]
-ax[2].plot(lim, lim, 'r:', lw=1)
-ax[2].set(xlim=lim, ylim=lim, xlabel='net u x input, |w| mean', ylabel='net u x input, rms',
-          title='units: two weightings')
 fig.tight_layout()
 figs['stp_parms'] = fig
 
