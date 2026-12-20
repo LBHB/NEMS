@@ -1,7 +1,5 @@
-"""Demonstrates several preprocessing utilities.
-NOTE: This script may not actually work yet!
-
-"""
+"""Demonstrates est/val splits and jackknifed fits (nems.preprocessing)."""
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: updated docstring; runs as of 2026-12-20 | date: 2026-12-20]
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -114,7 +112,7 @@ print(len(model_fit_list))
 
 # Predictions can be done across the entire list of fitted models, using our sets of masks as well
 prediction_set = jackknife_iterator.get_predicted_jackknifes(model_fit_list)
-predictions = prediction_set['prediction']
+predictions = prediction_set['output']  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: get_predicted_jackknifes returns 'output' and 'target' keys | date: 2026-12-20]
 targets = prediction_set['target']
 print(len(predictions))
 

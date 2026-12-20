@@ -13,10 +13,14 @@ log = logging.getLogger(__name__)
 from nems.registry import keyword_lib
 from nems.backends import get_backend
 from nems.metrics import get_metric
-from nems.visualization import plot_model, plot_model_outputs, plot_model_list
+# nems.visualization is imported lazily inside the plot methods below: it
+# pulls in nems.preprocessing, which imports back into nems.models, so a
+# module-level import here is a circular import whenever nems.models is
+# loaded before nems.visualization (e.g. `from nems.visualization import ...`
+# as the first nems import, when nems/__init__.py hasn't run).
 from nems.tools.lookup import lookup_fn_at
 from nems.tools.arrays import one_or_more_nan
-from nems.models.dataset import DataSet
+from nems.tools.dataset import DataSet
 # Temporarily import layers to make sure they're registered in keyword_lib
 import nems.layers
 del nems.layers
@@ -66,7 +70,8 @@ class Model:
     """
 
     def __init__(self, layers=None, name=None, dtype=np.float64, meta=None, output_name=None,
-                 fs=None, f_min=200, f_max=20000, primary_ear=0, from_saved=False):
+                 fs=None, f_min=200, f_max=20000, primary_ear=0, from_saved=False,
+                 seed=None):
         """
         Parameters
         ----------
@@ -79,6 +84,11 @@ class Model:
             meta : dict; optional.
                 A general-purpose dictionary for storing additional information
                 about the model.
+            seed : int or None; default=None.
+                Random seed for `sample_from_priors` (and so for the random
+                initialization in subclass `fit_LBHB` methods). None: unseeded,
+                a new random draw each call. Stored in `meta['seed']`, so it is
+                kept by `copy()` and saved/loaded with the model.
 
         See also
         --------
@@ -137,6 +147,10 @@ class Model:
             meta['f_min'] = f_min
         if 'primary_ear' not in meta.keys():
             meta['primary_ear'] = primary_ear
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: integer seed option for sample_from_priors | date: 2026-11-19]
+        if 'seed' not in meta.keys():
+            meta['seed'] = None if seed is None else int(seed)
+        # [AGENT EDIT END]
 
         self.meta = meta
         self.results = None   # holds FitResults after Model.fit()
@@ -161,6 +175,17 @@ class Model:
     def fs(self):
         """Sampling rate of resp"""
         return self.meta.get('fs',None)
+
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: integer seed option for sample_from_priors | date: 2026-11-19]
+    @property
+    def seed(self):
+        """Random seed used by `sample_from_priors` (None = unseeded)."""
+        return self.meta.get('seed', None)
+
+    @seed.setter
+    def seed(self, seed):
+        self.meta['seed'] = None if seed is None else int(seed)
+    # [AGENT EDIT END]
 
     @property
     def f_min(self):
@@ -457,7 +482,7 @@ class Model:
         See also
         --------
         nems.layers.base.Layer._evaluate
-        nems.models.dataset.DataSet
+        nems.tools.dataset.DataSet
         Model.generate_layer_data
 
         Warnings
@@ -505,6 +530,11 @@ class Model:
 
         if not return_full_data:
             out = data.outputs
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: outputs that from_keywords named only so each layer is addressable (2026-09-25) made predict() return a dict of every layer's output; leave them out here | date: 2026-12-20]
+            auto = {l.output for l in self.layers if getattr(l, '_auto_output', False)}
+            if auto and any(k not in auto for k in out):
+                out = {k: v for k, v in out.items() if k not in auto}
+            # [AGENT EDIT END]
             if len(out) == 1:
                 out = list(out.values())[0]
             elif self.output_name is not None:
@@ -869,6 +899,95 @@ class Model:
         """
         return self.evaluate(input, return_full_data=return_full_data, **eval_kwargs)
 
+    def predict_recording(self, rec, input_name='stim', output_name='resp',
+                          epoch_name=None):
+        """Evaluate this model on `rec[input_name]` and add the result as `rec['pred']`.
+
+        Single-recording, non-jackknifed port of the batching/stitching logic in
+        nems_lbhb.xforms.predict_lite (lines ~1109-1164): resolve a batching
+        epoch if one isn't given, build per-window (or continuous) input arrays,
+        predict, then scatter the flattened prediction back into a full-length
+        signal using the recording's mask (or an epoch-derived mask) so gaps
+        stay NaN.
+
+        Parameters
+        ----------
+        rec : nems.tools.recording.Recording
+            Must contain `input_name` and `output_name` signals.
+        input_name : str
+            Signal in `rec` to use as model input (default 'stim').
+        output_name : str
+            Signal in `rec` used only to determine the target shape/epochs for
+            stitching the prediction back together (default 'resp').
+        epoch_name : str or None
+            Epoch to batch predictions over (e.g. 'REFERENCE', 'WINDOW'). If
+            None, autodetect from `rec[input_name].epochs`; if none of those
+            epochs are present, prediction is done as one continuous batch.
+
+        Returns
+        -------
+        rec : nems.tools.recording.Recording
+            The same recording, with a 'pred' signal added.
+        """
+        if rec is None:
+            raise ValueError('rec must be provided')
+
+        all_inputs, _ = self.get_io_names()
+        existing_inputs = [i for i in all_inputs if i in rec.signals.keys()]
+        if ('state' in rec.signals.keys()) and ('state' not in existing_inputs):
+            existing_inputs.append('state')
+
+        if epoch_name is None:
+            if (rec[input_name].epochs.name == "WINDOW").sum() > 0:
+                epoch_name = "WINDOW"
+            elif (rec[input_name].epochs.name == "REFERENCE").sum() > 0:
+                epoch_name = "REFERENCE"
+            elif (rec[input_name].epochs.name == "EST_STIM").sum() > 0:
+                epoch_name = "EST_STIM"
+            elif (rec[input_name].epochs.name == "VAL_STIM").sum() > 0:
+                epoch_name = "VAL_STIM"
+            else:
+                epoch_name = ""
+            #log.info(f"predict_recording: found epoch_name {epoch_name!r} for batching")
+
+        batched = len(epoch_name) > 0
+        rr = rec.apply_mask()
+        if batched:
+            # (n_windows, T, C) — Model.evaluate expects a leading sample dim.
+            insig = rr[input_name].rasterize()
+            X = {'input': np.moveaxis(insig.extract_epoch(epoch_name), -1, 1)}
+            for i in existing_inputs:
+                X[i] = np.moveaxis(rr[i].rasterize().extract_epoch(epoch_name), -1, 1)
+            batch_size = X['input'].shape[0]
+        else:
+            # (T, C) — no sample dim; batch_size=0 tells evaluate() not to expect one.
+            X = {'input': np.moveaxis(rr[input_name].as_continuous(), -1, 0)}
+            for i in existing_inputs:
+                X[i] = np.moveaxis(rr[i].as_continuous(), -1, 0)
+            batch_size = 0
+
+        prediction = self.predict(X, batch_size=batch_size)
+        if type(prediction) is dict:
+            prediction = prediction['output']
+
+        if batched:
+            prediction = np.reshape(
+                prediction, (prediction.shape[0] * prediction.shape[1], -1)
+            )
+
+        pdata = np.zeros(rec[output_name].shape) * np.nan
+        if 'mask' in rec.signals.keys():
+            m = rec.get_mask_vector(match_signal=output_name)
+            pdata[:, m] = prediction.T
+        elif len(epoch_name) > 0:
+            m = rec[output_name].generate_epoch_mask(epoch_name).flatten().astype(bool)
+            pdata[:, m] = prediction.T
+        else:
+            pdata = prediction.T
+
+        rec['pred'] = rec[output_name]._modified_copy(data=pdata)
+        return rec
+
     def fit(self, input, target, target_name=None, prediction_name=None,
             backend='scipy', fitter_options=None, backend_options=None,
             verbose=1, in_place=False, freeze_layers=None, progress_fun=None,
@@ -1005,8 +1124,11 @@ class Model:
         # Initialize Backend subclass if not running in place on the same backend
         # note that for TF models, frozen parameters have to be labeled as such before the
         # backend is initialized. Is this actually true???
-        if ~in_place | (new_model.backend is None):
-            backend_class = get_backend(name=backend)
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: py3.12+ upgrade -- `~` on a bool is deprecated (removed in Python 3.16), and `~in_place | ...` was always truthy (~True == -2, ~False == -1), so the backend was rebuilt on every fit (bug). Fixed to the intended test: reuse the existing backend for in-place fits | date: 2026-10-19]
+        backend_class = get_backend(name=backend)
+        # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: in-place fits only reuse an existing backend of the requested kind (eg a scipy fit after a tf fit rebuilds); new backend_options still need in_place=False | date: 2026-10-19]
+        if (not in_place) or (new_model.backend is None) or \
+                not isinstance(new_model.backend, backend_class):
             # Build backend model.
             backend_obj = backend_class(
                 new_model, data, verbose=verbose, eval_kwargs=eval_kwargs,
@@ -1015,6 +1137,7 @@ class Model:
             new_model.backend = backend_obj
         else:
             log.info('Using in-place backend')
+        # [AGENT EDIT END]
         # Fit backend, save results.
         fit_results = new_model.backend._fit(
             data, verbose=verbose, eval_kwargs=eval_kwargs, **fitter_options
@@ -1070,9 +1193,11 @@ class Model:
 
         return new_model
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
     def dstrf(self, stim, D=25, out_channels=None, t_indexes=None,
               backend='tf', reset_backend=False, method='jacobian', backend_options=None,
-              remove_nl=False, verbose=1, **eval_kwargs):
+              remove_nl=False, verbose=1, warmup=0, **eval_kwargs):
+    # [AGENT EDIT END]
         """
         :param stim: input stimulus used to compute jacobian --> dSTRF
         :param D: memory of dSTRF (in time bins)
@@ -1083,17 +1208,30 @@ class Model:
         :param method: {'jacobian', 'delta'}
         :param backend_options: pass-through options for backend initialization
         :param verbose: future support for verbosity control
+        :param warmup: extra bins of stimulus history evaluated before the D-lag window (default 0). The model
+            is run on D + warmup bins ending at each t_index and only the last D lags of the jacobian are kept.
+            Use it for layers with state that outlasts D (eg stp): without it, the oldest lag stands in for all
+            earlier history (stp pads each slice with copies of its first bin). Every t_index must be
+            >= D + warmup - 1.
         :param eval_kwargs: pass-through options for model evaluation (req'd for backend init)
         :return:  dstrf : dict, each k,v pair is a [unit X t_index X lag X input_channel] array
                           typically dstrf['input'][cellid, t_index, :, :] is the spectro-temporal filter
                           for one cell at one time. other keys exist for models with multiple inputs.
         """
         if out_channels is None: out_channels=[0]
-        if t_indexes is None: t_indexes = np.arange(D,D*10,D)
+        if t_indexes is None: t_indexes = np.arange(D,D*10,D) + int(warmup)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup | date: 2026-12-18]
         if backend_options is None: backend_options = {}
         if not isinstance(stim, dict):
             stim = {'input': stim}
-        input = {key: stim[key][np.newaxis, :D, :] for key in stim.keys()}
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
+        L = D + int(warmup)                                   # bins evaluated per t_index
+        t_indexes = np.asarray(t_indexes)
+        if (t_indexes < L - 1).any():
+            raise ValueError(f'dstrf: t_indexes must be >= D + warmup - 1 = {L - 1} (min {t_indexes.min()})')
+        input = {key: stim[key][np.newaxis, :L, :] for key in stim.keys()}
+        if getattr(self, '_dstrf_backend_len', None) not in (None, L):
+            reset_backend = True                              # backend was built for another slice length
+        # [AGENT EDIT END]
 
         # Get Backend subclass if not running in place on the same backend
         if reset_backend | (self.dstrf_backend is None):
@@ -1120,16 +1258,20 @@ class Model:
             self.dstrf_backend = backend_class(
                 dstrf_model, data, verbose=verbose, eval_kwargs=eval_kwargs,
                 **backend_options )
+            self._dstrf_backend_len = L  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup | date: 2026-12-18]
 
         dstrf = {key: np.zeros((len(out_channels), len(t_indexes), data.shape[2], D)) for key, data in input.items()}
-        log.info(f"dSTRF for {len(out_channels)} out channels")
+        log.info(f"dSTRF for {len(out_channels)} out channels" + (f", warmup {warmup} bins" if warmup else ""))
 
         # SVD 2024-03-10 - Vectorized out_channels loop. Duh. Unclear why this wasn't happening before!
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
         for timeidx, time in enumerate(t_indexes):
-            s = [stim[key][np.newaxis, (time - D + 1):(time+1), :].astype('float32') for key in stim.keys()]
+            s = [stim[key][np.newaxis, (time - L + 1):(time+1), :].astype('float32') for key in stim.keys()]
             jacobian_matrix = self.dstrf_backend.get_jacobian(s, out_channels)
             for idx, key in enumerate(dstrf.keys()):
-                dstrf[key][:, timeidx, :, :] = np.moveaxis(jacobian_matrix[idx][:, 0, :, :].numpy(), [1,2], [2,1])
+                # jacobian (out, 1, L, chan) -> keep the last D lags -> (out, chan, D)
+                dstrf[key][:, timeidx, :, :] = np.moveaxis(jacobian_matrix[idx][:, 0, -D:, :].numpy(), [1,2], [2,1])
+        # [AGENT EDIT END]
 
         #for outidx, out_channel in enumerate(out_channels):
         #    if ('cellids' in self.meta.keys()) & ('r_test' in self.meta.keys()):
@@ -1500,7 +1642,100 @@ class Model:
         for k, v in layer_dict.items():
             self.layers[k].set_parameter_values(v)
 
-    def sample_from_priors(self, n=1):
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: one shared fit_LBHB for all prebuilt models (was copied into LN_STRF, LN_pop, CNN_pop, LN/CNN_reconstruction, binary) | date: 2026-11-19]
+    # Default options for fit_LBHB. Subclasses override individual entries with
+    # a class-level dict, eg fit_LBHB_defaults = {'early_stopping_tolerance': 5e-4}
+    fit_LBHB_defaults = {}
+    _fit_LBHB_base_defaults = {
+        'cost_function': 'nmse', 'learning_rate': 1e-3, 'epochs': 8000,
+        'early_stopping_tolerance': 1e-4, 'two_stage': True, 'stage1_epochs': None,
+    }
+
+    def fit_LBHB(self, X, Y, cost_function=None, fitter='tf', learning_rate=None,
+                 epochs=None, early_stopping_tolerance=None, init_from_priors=True,
+                 seed=None, two_stage=None, stage1_epochs=None, **fitter_kwargs):
+        """LBHB standard fit: optional random init, then a 2-stage fit.
+
+        Stage 1 fits with the output nonlinearity (last layer) skipped, using
+        10x the learning rate and early-stopping tolerance and `stage1_epochs`
+        epochs. Stage 2 unskips it and fits with `learning_rate`,
+        `early_stopping_tolerance` and `epochs`. With `two_stage=False`, or if
+        the last layer has no nonlinearity to skip, only stage 2 runs.
+
+        Options left as None take the class defaults: `fit_LBHB_defaults`
+        (set per subclass) on top of `_fit_LBHB_base_defaults`.
+
+        Parameters
+        ----------
+        X, Y : ndarray
+            Input and target, (S, T, N): fits use batch_size=None, so axis 0
+            is samples. Add a leading axis to (T, N) data.
+        cost_function : str; default 'nmse'.
+        fitter : str; default 'tf'. Backend name.
+        learning_rate : float; default 1e-3 (stage 2; stage 1 uses 10x).
+        epochs : int; default 8000 (stage 2).
+        early_stopping_tolerance : float; default 1e-4 (stage 2; stage 1 10x).
+        init_from_priors : bool; default True.
+            True: start from a fresh sample of the parameter priors (discards
+            current values). False: start from the current parameters, eg to
+            continue a previous fit.
+        seed : int or None.
+            Seed for sample_from_priors (None: use self.seed; unseeded if that
+            is None too). Ignored if init_from_priors=False.
+        two_stage : bool; default True.
+        stage1_epochs : int or None; default None = epochs // 2.
+        fitter_kwargs :
+            Extra backend fitter options (eg validation_split), used in both
+            stages.
+
+        Returns
+        -------
+        Model : fitted copy, with `out_range` set to the target range +-10%.
+
+        """
+        opts = {**self._fit_LBHB_base_defaults, **self.fit_LBHB_defaults}
+        given = {'cost_function': cost_function, 'learning_rate': learning_rate,
+                 'epochs': epochs, 'early_stopping_tolerance': early_stopping_tolerance,
+                 'two_stage': two_stage, 'stage1_epochs': stage1_epochs}
+        opts.update({k: v for k, v in given.items() if v is not None})
+        if opts['stage1_epochs'] is None:
+            opts['stage1_epochs'] = int(opts['epochs'] / 2)
+
+        fitter_options2 = {'cost_function': opts['cost_function'],
+                           'early_stopping_tolerance': opts['early_stopping_tolerance'],
+                           'validation_split': 0,
+                           'learning_rate': opts['learning_rate'],
+                           'epochs': opts['epochs']}
+        fitter_options2.update(fitter_kwargs)
+        fitter_options = {**fitter_options2,
+                          'early_stopping_tolerance': opts['early_stopping_tolerance'] * 10,
+                          'learning_rate': opts['learning_rate'] * 10,
+                          'epochs': opts['stage1_epochs']}
+
+        if init_from_priors:
+            model = self.sample_from_priors(seed=seed)
+        else:
+            model = self.copy()
+
+        nl_layer = model.layers[-1]
+        if opts['two_stage'] and hasattr(nl_layer, 'skip_nonlinearity'):
+            log.info('Fit stage 1: without static output nonlinearity')
+            nl_layer.skip_nonlinearity()
+            model = model.fit(input=X, target=Y, backend=fitter,
+                              fitter_options=fitter_options, batch_size=None)
+            model.layers[-1].unskip_nonlinearity()
+            log.info('Fit stage 2: with static output nonlinearity')
+        model = model.fit(input=X, target=Y, backend=fitter, verbose=0,
+                          fitter_options=fitter_options2, batch_size=None)
+
+        ymin, ymax = Y.min(axis=tuple(range(Y.ndim - 1))), Y.max(axis=tuple(range(Y.ndim - 1)))
+        ydelta = (ymax - ymin) * 0.1
+        model.out_range = [ymin - ydelta, ymax + ydelta]
+
+        return model
+    # [AGENT EDIT END]
+
+    def sample_from_priors(self, n=1, seed=None):
         """Get a copy of `Model` with new parameter values sampled from priors.
 
         Parameters
@@ -1508,6 +1743,11 @@ class Model:
         n : int; default=1.
             For `n > 1`, a list of `n` Model copies will be returned. This
             option is ignored if `inplace=True`.
+        seed : int or None; default=None.
+            Random seed for the draw. None: use `self.seed` (set at init);
+            if that is also None the draw is unseeded. Seeding reproduces the
+            same sample(s); with `n > 1` the copies still differ from each
+            other. numpy's global random state is restored afterwards.
 
         Returns
         -------
@@ -1519,14 +1759,27 @@ class Model:
 
         """
 
-        m = self
-        model_copies = []
-        for i in range(n):
-            # Can't copy all from self, otherwise samples will be the same.
-            m = m.copy()
-            for layer in m.layers:
-                layer.sample_from_priors(inplace=True)
-            model_copies.append(m)
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: integer seed option for sample_from_priors | date: 2026-11-19]
+        # Priors draw with scipy rvs(random_state=None), ie numpy's global
+        # RandomState: seed it for the draw, then restore the caller's state.
+        if seed is None:
+            seed = self.seed
+        if seed is not None:
+            saved_state = np.random.get_state()
+            np.random.seed(int(seed))
+        try:
+            m = self
+            model_copies = []
+            for i in range(n):
+                # Can't copy all from self, otherwise samples will be the same.
+                m = m.copy()
+                for layer in m.layers:
+                    layer.sample_from_priors(inplace=True)
+                model_copies.append(m)
+        finally:
+            if seed is not None:
+                np.random.set_state(saved_state)
+        # [AGENT EDIT END]
         if n == 1:
             # Remove singleton list wrapper
             model_copies = model_copies[0]
@@ -1618,7 +1871,19 @@ class Model:
 
         By default, the result of each `Layer.evaluate` will be shown.
         """
+        from nems.visualization import plot_model
         return plot_model(self, input, target, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: block diagram of the model's layers | date: 2026-12-19]
+    def plot_diagram(self, ax=None, **kwargs):
+        """Block diagram of the layers, box height ~ number of channels.
+
+        Alias for `nems.visualization.model.plot_model_diagram`. Draws in `ax`
+        if given, otherwise in a new figure; returns the axes.
+        """
+        from nems.visualization import plot_model_diagram
+        return plot_model_diagram(self, ax=ax, **kwargs)
+    # [AGENT EDIT END]
 
     # added .summary() to mirror tensorflow models, for intuitive comparisons.
     def summary(self):
@@ -1710,8 +1975,11 @@ class Model:
                     # (already set by the registry) instead of always getting
                     # a numeric suffix.
                     layers[i]._name = f"{k}{kwdict[k]}"
-                    if (layers[i].output is None) & (i < len(keywords) - 1):
-                        layers[i].output = f"{k}{kwdict[k]}"
+                # [AGENT EDIT START | agent: claude | user: svd | reason: name every intermediate layer's output (not just ones renamed above for a keyword clash), so each layer is individually addressable by name -- e.g. by TensorFlowBackend.evaluate_all_layers(), which looks up each layer's saved output by this key and silently skipped layers where it was still None | date: 2026-09-25]
+                if (layers[i].output is None) & (i < len(keywords) - 1):
+                    layers[i].output = layers[i].name
+                    layers[i]._auto_output = True  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: predict() skips auto-named outputs; saved with the layer's attributes | date: 2026-12-20]
+                # [AGENT EDIT END]
             return cls(layers=layers)
 
     # Add compatibility for saving to json
@@ -2046,6 +2314,7 @@ class Model_List:
         -------
         Figure
         """
+        from nems.visualization import plot_model_list
         return plot_model_list(self.model_list, input, target, plot_comparitive, plot_full, correlation=correlation)
 
 

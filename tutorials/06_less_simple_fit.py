@@ -17,8 +17,8 @@ def my_complicated_data_loader(file_path):
     CHANNELS = 18
 
     spectrogram = np.random.rand(TIME, CHANNELS)
-    response = np.stack(spectrogram[:, :5])
     pupil_size = np.random.rand(TIME, 1)
+    response = spectrogram[:, :1] + 0.5*pupil_size  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: 1-channel target to match the 1-channel model output | date: 2026-12-20]
     other_state = np.random.rand(TIME, 1)
     return spectrogram, response, pupil_size, other_state, TIME, CHANNELS
 stim, resp, pupil, state, TIME, CHANNELS = my_complicated_data_loader('/path/data.csv')
@@ -39,7 +39,7 @@ stim, resp, pupil, state, TIME, CHANNELS = my_complicated_data_loader('/path/dat
 class Sum(Layer):
     def evaluate(self, *inputs):
         # All inputs are treated the same, no fittable parameters.
-        return np.sum(inputs)
+        return np.sum(inputs, axis=0)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: np.sum(inputs) summed everything to one scalar | date: 2026-12-20]
     
 ###########################
 # Linear Weighting Layer, dummy layer that allows some manipulation of provided data
@@ -103,12 +103,11 @@ model = Model(layers=layers)
 # instead of using the `add_layers()` method. These approaches are
 # interchangeable.
 
-# TODO: this won't work yet since there are multiple outputs.
 # We fit as before, but provide the `input` dictionary in place of individual
 # variables. The necessary inputs are already specified in the layers, so we
 # only need to tell the model what data to match its output to (`resp`).
 fitted_model = model.fit(input=input, target=resp, fitter_options=options)
-prediction = model.predict(input)
+prediction = fitted_model.predict(input)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: predict with the fitted model | date: 2026-12-20]
 
 # plots our fitted model, and graphs of raw data before model fitting
 fitted_model.plot(input=input, target=resp, figure_kwargs={'figsize': (12,8)})

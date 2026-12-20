@@ -67,12 +67,12 @@ fitted_model2 = model2.fit(spectrogram_fit, response_fit, fitter_options=options
 fitted_model.plot(spectrogram_test, target=response_test)
 fitted_model2.plot(spectrogram_test, target=response_test)
 
-# Small comparison of model2's first layer coefficients pre vs. post fit.
+# Small comparison of model2's first layer (WeightChannels) coefficients pre vs. post fit.  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: comment/label said FIR | date: 2026-12-20]
 # model.layers and model.layers[x].(coefficients/prior/bounds) will provide
 # useful information regarding the given model.
 print(f"""
-    FIR coefficients:\n {model2.layers[0].coefficients}
-    Fitted FIR coefficients:\n {fitted_model2.layers[0].coefficients}
+    WeightChannels coefficients:\n {model2.layers[0].coefficients}
+    Fitted WeightChannels coefficients:\n {fitted_model2.layers[0].coefficients}
 """)
 
 ###########################
@@ -88,7 +88,7 @@ print(f"""
 # NOTE: If predictions are a dictionary, the keys will be titles for each prediction
 ###########################
 
-# For example, we can compare our original unfitted model next to our fitted models results
+# For example, we can compare the rank-1 and rank-2 models' predictions  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: comment described an unfitted model | date: 2026-12-20]
 pred_model = fitted_model.predict(spectrogram_test)
 pred_model2  = fitted_model2.predict(spectrogram_test)
 visualization.plot_predictions({fitted_model.name: pred_model,

@@ -11,7 +11,6 @@ from nems.layers import (
     WeightChannels, WeightChannelsGaussian, FiniteImpulseResponse,
     RectifiedLinear, DoubleExponential, LevelShift, Sigmoid
     )
-from nems.visualization.model import plot_nl
 
 log = logging.getLogger(__name__)
 
@@ -21,9 +20,11 @@ log = logging.getLogger(__name__)
 
 class LN_reconstruction(Model):
 
-    def __init__(self, time_bins, channels, out_channels, rank=None,
-                 nonlinearity='RectifiedLinear',
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: add causal option (FIR uses only current and past resp); None defaults so from_saved/json load works (2026-11-19) | date: 2026-11-18]
+    def __init__(self, time_bins=None, channels=None, out_channels=None, rank=None,
+                 nonlinearity='RectifiedLinear', causal=False,
                  nl_kwargs=None, from_saved=False, **model_init_kwargs):
+    # [AGENT EDIT END]
         """Linear-nonlinear Spectro-Temporal Receptive Field model.
 
         Contains the following layers:
@@ -60,6 +61,12 @@ class LN_reconstruction(Model):
         nl_kwargs : dict; optional.
             Additional keyword arguments for the nonlinearity Layer, like
             `no_shift` or `no_offset` for `RectifiedLinear`.
+        causal : bool; default=False.
+            If True, the FIR filter is causal: the reconstruction at time t
+            uses only neural activity at times <= t (`time_bins` lags, 0 to
+            time_bins-1). If False (default), the filter spans roughly
+            +-time_bins/2 around t, so it also uses activity after t (the
+            response lags the stimulus, so this usually reconstructs better).
         model_init_kwargs : dict; optional.
             Additional keyword arguments for `Model.__init__`, like `dtype`
             or `meta`.
@@ -70,15 +77,20 @@ class LN_reconstruction(Model):
         if from_saved:
             return
 
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: add causal option (FIR uses only current and past resp) | date: 2026-11-18]
+        include_anticausal = not causal
         # Add STRF
         if rank is None:
             # Full-rank finite impulse response
-            fir = FiniteImpulseResponse(include_anticausal=True, shape=(time_bins, channels, out_channels))
+            fir = FiniteImpulseResponse(include_anticausal=include_anticausal,
+                                        shape=(time_bins, channels, out_channels))
             self.add_layers(fir)
         else:
             wc = WeightChannels(shape=(channels, rank))
-            fir = FiniteImpulseResponse(include_anticausal=True, shape=(time_bins, rank, out_channels))
+            fir = FiniteImpulseResponse(include_anticausal=include_anticausal,
+                                        shape=(time_bins, rank, out_channels))
             self.add_layers(wc, fir)
+        # [AGENT EDIT END]
 
         # Add static nonlinearity
         if nonlinearity in ['DoubleExponential', 'dexp', 'DEXP']:
@@ -100,29 +112,11 @@ class LN_reconstruction(Model):
         # TODO: modify initial parameters based on stimulus statistics?
         return LN_reconstruction(time_bins, channels, **kwargs)
 
-    def fit_LBHB(self, X, Y, cost_function='nmse', fitter='tf'):
-        fitter_options = {'cost_function': cost_function,  # 'nmse'
-                          'early_stopping_tolerance': 5e-3,
-                          'validation_split': 0,
-                          'learning_rate': 1e-2, 'epochs': 3000
-                          }
-        fitter_options2 = {'cost_function': cost_function,
-                           'early_stopping_tolerance': 5e-4,
-                           'validation_split': 0,
-                           'learning_rate': 1e-3, 'epochs': 8000
-                           }
-
-        model = self.sample_from_priors()
-
-        model.layers[-1].skip_nonlinearity()
-        model = model.fit(input=X, target=Y, backend=fitter,
-                          fitter_options=fitter_options, batch_size=None)
-        model.layers[-1].unskip_nonlinearity()
-        log.info('Fit stage 2: with static output nonlinearity')
-        model = model.fit(input=X, target=Y, backend=fitter,
-                          verbose=0, fitter_options=fitter_options2, batch_size=None)
-
-        return model
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fit_LBHB moved to base Model | date: 2026-11-19]
+    # fit_LBHB inherited from nems.models.base.Model, with decoder defaults:
+    # stage-2 early-stopping tolerance 5e-4 (stage 1: 5e-3), 3000 stage-1 epochs
+    fit_LBHB_defaults = {'early_stopping_tolerance': 5e-4, 'stage1_epochs': 3000}
+    # [AGENT EDIT END]
 
     # TODO
     # @module('CNNrecon')
@@ -138,9 +132,11 @@ class LN_reconstruction(Model):
 
 class CNN_reconstruction(Model):
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: add causal option (FIR uses only current and past resp), as in LN_reconstruction | date: 2026-11-18]
     def __init__(self, time_bins=11, channels=None, out_channels=None, L1=10, L2=0,
-                 nonlinearity='RectifiedLinear',
+                 nonlinearity='RectifiedLinear', causal=False, L1_reps=1,
                  nl_kwargs=None, from_saved=False, **model_init_kwargs):
+    # [AGENT EDIT END]
         """CNN-based spectrogram population decoder.
 
         Contains the following layers:
@@ -177,6 +173,17 @@ class CNN_reconstruction(Model):
         nl_kwargs : dict; optional.
             Additional keyword arguments for the nonlinearity Layer, like
             `no_shift` or `no_offset` for `RectifiedLinear`.
+        causal : bool; default=False.
+            If True, the FIR filter is causal: the reconstruction at time t
+            uses only neural activity at times <= t (`time_bins` lags, 0 to
+            time_bins-1). If False (default), the filter spans roughly
+            +-time_bins/2 around t. Unused if time_bins == 1.
+        L1_reps : int; default=1.
+            Number of WeightChannels + FIR + ReLU blocks in layer 1 (as in
+            CNN_pop). Block 1 maps `channels` -> L1; each later block maps
+            L1 -> L1 with its own `time_bins`-tap FIR, so L1_reps=2 gives two
+            stacked FIR layers (total temporal span 2*(time_bins-1)+1 bins).
+            Requires time_bins > 1 when L1_reps > 1.
         model_init_kwargs : dict; optional.
             Additional keyword arguments for `Model.__init__`, like `dtype`
             or `meta`.
@@ -186,21 +193,34 @@ class CNN_reconstruction(Model):
         super().__init__(**model_init_kwargs)
         if from_saved:
             return
+        if time_bins>1:
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: causal option; L1_reps stacked wc+fir+relu blocks (copied from CNN_pop) | date: 2026-11-18]
+            for rep_idx in range(L1_reps):
+                N_in = channels if rep_idx == 0 else L1
+                wc1 = WeightChannels(shape=(N_in, 1, L1))
+                fir1 = FiniteImpulseResponse(include_anticausal=not causal,
+                                             shape=(time_bins, 1, L1))
+                relu1 = RectifiedLinear(shape=(L1,), no_offset=False, no_shift=False)
+                self.add_layers(wc1, fir1, relu1)
+            # [AGENT EDIT END]
+        else:
+            if L1_reps > 1:
+                raise ValueError("L1_reps > 1 requires time_bins > 1")
+            relu1 = RectifiedLinear(shape=(L1,), no_offset=False, no_shift=False)
+            wc1 = WeightChannels(shape=(channels, L1))
+            self.add_layers(wc1, relu1)
 
-        wc1 = WeightChannels(shape=(channels, 1, L1))
-        fir1 = FiniteImpulseResponse(include_anticausal=True, shape=(time_bins, 1, L1))
-        relu1 = RectifiedLinear(shape=(L1,), no_offset=False, no_shift=False)
         if L2 > 0:
 
             wc2 = WeightChannels(shape=(L1, L2))
             relu2 = RectifiedLinear(shape=(L2,), no_offset=False, no_shift=False)
             wc3 = WeightChannels(shape=(L2, out_channels))
 
-            self.add_layers(wc1, fir1, relu1, wc2, relu2, wc3)
+            self.add_layers(wc2, relu2, wc3)
         else:
             wc2 = WeightChannels(shape=(L1, out_channels))
 
-            self.add_layers(wc1, fir1, relu1, wc2)
+            self.add_layers(wc2)
 
         # Add static nonlinearity
         if nonlinearity in ['DoubleExponential', 'dexp', 'DEXP']:
@@ -222,31 +242,11 @@ class CNN_reconstruction(Model):
         # TODO: modify initial parameters based on stimulus statistics?
         return LN_reconstruction(time_bins, channels, **kwargs)
 
-    def fit_LBHB(self, X, Y, cost_function='nmse', fitter='tf'):
-
-        fitter_options = {'cost_function': cost_function,  # 'nmse'
-                          'early_stopping_tolerance': 5e-3,
-                          'validation_split': 0,
-                          'learning_rate': 1e-2, 'epochs': 3000
-                          }
-        fitter_options2 = {'cost_function': cost_function,
-                           'early_stopping_tolerance': 5e-4,
-                           'validation_split': 0,
-                           'learning_rate': 1e-3, 'epochs': 8000
-                           }
-
-        model = self.sample_from_priors()
-        #model = model.sample_from_priors()
-
-        model.layers[-1].skip_nonlinearity()
-        model = model.fit(input=X, target=Y, backend=fitter,
-                          fitter_options=fitter_options, batch_size=None)
-        model.layers[-1].unskip_nonlinearity()
-        log.info('Fit stage 2: with static output nonlinearity')
-        model = model.fit(input=X, target=Y, backend=fitter,
-                          verbose=0, fitter_options=fitter_options2, batch_size=None)
-
-        return model
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fit_LBHB moved to base Model | date: 2026-11-19]
+    # fit_LBHB inherited from nems.models.base.Model, with decoder defaults:
+    # stage-2 early-stopping tolerance 5e-4 (stage 1: 5e-3), 3000 stage-1 epochs
+    fit_LBHB_defaults = {'early_stopping_tolerance': 5e-4, 'stage1_epochs': 3000}
+    # [AGENT EDIT END]
 
     # TODO
     # @module('CNNrecon')
@@ -327,26 +327,18 @@ class binary(Model):
         time_bins = max(1, int(filter_duration / 1000 * sampling_rate))
         return cls(time_bins=time_bins, channels=channels, **kwargs)
 
-    def fit_LBHB(self, X, Y, cost_function='binary_crossentropy',
-                 fitter='tf', init_priors=True,
-                 **fitopts_kwargs):
-        # fitter_options = {'cost_function': cost_function,
-        #                   'early_stopping_tolerance': 5e-3,
-        #                   'validation_split': 0,
-        #                   'learning_rate': 1e-2, 'epochs': 3000}
-        fitter_options2 = {'cost_function': cost_function,
-                           'early_stopping_tolerance': 5e-4,
-                           'validation_split': 0,
-                           'learning_rate': 1e-3, 'epochs': 8000}
-        fitter_options2.update(**fitopts_kwargs)
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fit_LBHB moved to base Model | date: 2026-11-19]
+    # single-stage fit (no output-NL skipping: crossentropy needs sigmoid output)
+    fit_LBHB_defaults = {'cost_function': 'binary_crossentropy', 'two_stage': False,
+                         'early_stopping_tolerance': 5e-4}
 
-        if init_priors:
-            model = self.sample_from_priors()
-        #model = model.fit(input=X, target=Y, backend=fitter,
-        #                  fitter_options=fitter_options, batch_size=None)
-        model = model.fit(input=X, target=Y, backend=fitter,
-                          verbose=0, fitter_options=fitter_options2, batch_size=None)
-        return model
+    def fit_LBHB(self, X, Y, init_priors=True, **kwargs):
+        """Model.fit_LBHB, one stage with binary crossentropy.
+        init_priors : old name for init_from_priors (kept for existing callers).
+        """
+        kwargs.setdefault('init_from_priors', init_priors)
+        return super().fit_LBHB(X, Y, **kwargs)
+    # [AGENT EDIT END]
 # [AGENT EDIT END]
 
 ##

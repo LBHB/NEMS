@@ -12,17 +12,19 @@ remote_uri = 'https://nemspublic.s3.us-west-2.amazonaws.com'
 datapath = pathlib.Path(__file__).parent / 'saved_data'
 modelpath = pathlib.Path(__file__).parent / 'saved_models'
 
-demo_files = ['TAR010c-18-2.npz', "TAR010c_data.npz"]
+demo_files = ['TAR010c-18-2.npz', "TAR010c_data.npz", 'woman_speaking.wav']  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: tutorial 14 wav was never downloaded | date: 2026-12-20]
 model_files = {
     'CNN-18': 'CNN-gtgram.fs100.ch18-norm.l1.json',
     #'CNN-18':       'gtgram.fs100.ch18.pop-loadpop-norm.l1-popev_wc.18x1x70.g-fir.15x1x70-relu.70.o.s-wc.70x1x90-fir.10x1x90-relu.90.o.s-wc.90x120-relu.120.o.s-wc.120xR-dexp.R_lite.tf.init.lr1e3.t3.es20.rb10-lite.tf.lr1e4.json',
-    'CNN-18-fixed': 'gtgram.fs100.ch18.pop-loadpop-norm.l1-popev_wc.18x1x70.g-fir.15x1x70-relu.70-wc.70x1x90-fir.10x1x90-relu.90-wc.90x120-relu.120-wc.120xR-dexp.R_lite.tf.init.lr1e3.t3.es20.rb10-lite.tf.lr1e4.json',
+    # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: dropped CNN-18-fixed, its file is not on S3 (404) | date: 2026-12-20]
+    # TODO: find out what happened to the CNN-18-fixed json (never uploaded? deleted?); re-upload to sample_models/ and restore the entry if a copy exists
     'CNN-32':       'CNN-gtgram.fs100.ch32-norm.l1.json',
     'CNN-32-fixed': 'gtgram.fs100.ch32.pop-loadpop-norm.l1-popev_wc.32x1x70.g-fir.15x1x70-relu.70-wc.70x1x90-fir.10x1x90-relu.90-wc.90x120-relu.120-wc.120xR-dexp.R_lite.tf.init.lr1e3.t3.es20.rb10-lite.tf.lr1e4.json',
 }
 
 def download_data(url, filepath):
     r = requests.get(url, stream=True)
+    r.raise_for_status()  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: don't save an S3 error page as the data file | date: 2026-12-20]
     with open(filepath, 'wb') as f:
         for chunk in r.iter_content(chunk_size=1024):
             if chunk:

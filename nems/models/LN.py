@@ -13,7 +13,9 @@ from nems.layers import (
     WeightChannels, WeightChannelsGaussian, FiniteImpulseResponse,
     RectifiedLinear, DoubleExponential, LevelShift
     )
-from nems.visualization.model import plot_nl
+# nems.visualization.model.plot_nl is imported lazily in LN.plot() below --
+# a module-level nems.visualization import from within nems.models is a
+# circular import (visualization -> preprocessing/layers -> models).
 # [AGENT EDIT START | agent: claude | user: svd | reason: use shared joblib_memory decorator from nems.tools.utils instead of a local duplicate, now that nems.preprocessing.spectrogram also needs one | date: 2026-07-16]
 from nems.tools.utils import joblib_memory, get_joblib_memory
 # [AGENT EDIT END]
@@ -113,46 +115,7 @@ class LN_STRF(Model):
         # TODO: modify initial parameters based on stimulus statistics?
         return LN_STRF(time_bins, channels, **kwargs)
 
-    def fit_LBHB(self, X,Y, cost_function = 'nmse', fitter='tf',
-                 learning_rate = 1e-3, epochs=8000, early_stopping_tolerance = 1e-4,
-                 init_from_priors=True):
-        """2-stage fit with freezing/unfreezing NL
-        :param Y:
-        :param cost_function:
-        :param fitter:
-        :return:
-        """
-
-        fitter_options = {'cost_function': cost_function,  # 'nmse'
-                          'early_stopping_tolerance': early_stopping_tolerance*10,
-                          'validation_split': 0,
-                          'learning_rate': learning_rate*10, 'epochs': int(epochs/2)
-                          }
-        fitter_options2 = {'cost_function': cost_function,
-                           'early_stopping_tolerance': early_stopping_tolerance,
-                           'validation_split': 0,
-                           'learning_rate': learning_rate, 'epochs': epochs
-                           }
-
-        if init_from_priors:
-            strf = self.sample_from_priors()
-        else:
-            strf = self.copy()
-            
-        log.info('Fit stage 1: w/o static output nonlinearity')
-        strf.layers[-1].skip_nonlinearity()
-        strf = strf.fit(input=X, target=Y, backend=fitter,
-                        fitter_options=fitter_options, batch_size=None)
-        strf.layers[-1].unskip_nonlinearity()
-        log.info('Fit stage 2: with static output nonlinearity')
-        strf = strf.fit(input=X, target=Y, backend=fitter,
-                        verbose=0, fitter_options=fitter_options2, batch_size=None)
-
-        ymin, ymax = Y.min(axis=tuple(range(Y.ndim - 1))), Y.max(axis=tuple(range(Y.ndim - 1)))
-        ydelta = (ymax-ymin) * 0.1
-        strf.out_range = [ymin-ydelta, ymax+ydelta]
-
-        return strf
+    # fit_LBHB: inherited from nems.models.base.Model (default options)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: fit_LBHB moved to base Model | date: 2026-11-19]
 
     def get_strf(self, channels=None):
         wc = self.layers[0].coefficients
@@ -174,6 +137,7 @@ class LN_STRF(Model):
 
         LN_plot_strf(self, ax=ax[0], **kwargs)
         if len(ax)>1:
+            from nems.visualization.model import plot_nl
             ymin, ymax = self.out_range[0][0], self.out_range[1][0]
             plot_nl(self.layers[-1], range=[ymin, ymax], ax=ax[1])
             plt.tight_layout()
@@ -213,10 +177,13 @@ class LN_STRF(Model):
         for op in options:
             if op=='g':
                 d['gaussian']=True
-            elif op in ['lvl','dexp','relu']:
+            elif op in ['lvl','dexp','relu','relu0']:
                 d['nonlinearity']=op
                 if op=='relu':
                     d['nl_kwargs'] = {'no_shift': False, 'no_offset': False}
+                elif op == 'relu0':
+                    d['nl_kwargs'] = {}
+                    d['nonlinearity'] = 'relu'
             elif op.startswith('l2'):
                 d['regularizer']=op
         return LN_STRF(**d)
@@ -293,21 +260,26 @@ class LN_pop(Model):
             fir_reg1=regularizer
         else:
             fir_reg1=None
+        # [AGENT EDIT START | agent: claude-sonnet-5 | user: svd | reason: use FiniteImpulseResponse's own native stride/pool_mode instead of a separate frozen-boxcar agg layer appended after the nonlinearity; harmonizes LN_pop with the FIR/STRF pooling refactor. Note this moves pooling to before the static nonlinearity instead of after (intentional, accepted behavior change) | date: 2026-08-04]
         if rank is None:
             # Full-rank finite impulse response, one per output channel
             fir = FiniteImpulseResponse(shape=(time_bins, channels_in, channels_out),
-                                        regularizer=regularizer, include_anticausal=include_anticausal)
+                                        regularizer=regularizer, include_anticausal=include_anticausal,
+                                        stride=stride)
             self.add_layers(fir)
         elif share_tuning:
             wc = wc_class1(shape=(channels_in, 1, rank), regularizer=reg1)
             fir = FiniteImpulseResponse(shape=(time_bins, 1, rank),
-                                        include_anticausal=include_anticausal, regularizer=fir_reg1)
+                                        include_anticausal=include_anticausal, regularizer=fir_reg1,
+                                        stride=stride)
             wc2 = WeightChannels(shape=(rank, channels_out), regularizer=regularizer)
             self.add_layers(wc, fir, wc2)
         else:
             wc = wc_class1(shape=(channels_in, rank, channels_out), regularizer=reg1)
-            fir = FiniteImpulseResponse(shape=(time_bins, rank, channels_out), include_anticausal=include_anticausal, regularizer=fir_reg1)
+            fir = FiniteImpulseResponse(shape=(time_bins, rank, channels_out), include_anticausal=include_anticausal,
+                                        regularizer=fir_reg1, stride=stride)
             self.add_layers(wc, fir)
+        # [AGENT EDIT END]
 
         # Add static nonlinearity
         if nonlinearity in ['DoubleExponential', 'dexp', 'DEXP']:
@@ -327,12 +299,6 @@ class LN_pop(Model):
             nonlinearity = nl_class(shape=(channels_out,), **nl_kwargs)
             self.add_layers(nonlinearity)
 
-        if stride > 1:
-            agg = FiniteImpulseResponse(shape=(stride, 1, channels_out), stride=stride)
-            agg['coefficients'] = np.ones(agg.shape)/stride
-            agg.freeze_parameters('coefficients')
-            self.add_layers(agg)
-
         self.out_range = [[-1]*channels_out, [3]*channels_out]
         self.stride = stride
         self.meta['out_range']=[[-1]*channels_out, [3]*channels_out]
@@ -347,55 +313,7 @@ class LN_pop(Model):
         # TODO: modify initial parameters based on stimulus statistics?
         return LN_pop(time_bins, channels_in, channels_out, **kwargs)
 
-    def fit_LBHB(self, X,Y, cost_function = 'nmse', fitter='tf',
-                 learning_rate = 1e-3, epochs=8000, early_stopping_tolerance=1e-4,
-                 init_from_priors=True):
-        """
-        2-stage fit with freezing/unfreezing NL
-        :param X: (T, channels_in) or (batch, T, channels_in) input
-        :param Y: (T, channels_out) or (batch, T, channels_out) ouput
-        :param cost_function:
-        :param fitter: default is tf
-        :param learning_rate:
-        :param epochs:
-        :param early_stopping_tolerance:
-        :return:
-        """
-
-        fitter_options = {'cost_function': cost_function,  # 'nmse'
-                          'early_stopping_tolerance': early_stopping_tolerance*10,
-                          'validation_split': 0,
-                          'learning_rate': learning_rate*10, 'epochs': int(epochs/2)
-                          }
-        fitter_options2 = {'cost_function': cost_function,
-                           'early_stopping_tolerance': early_stopping_tolerance,
-                           'validation_split': 0,
-                           'learning_rate': learning_rate, 'epochs': epochs
-                           }
-
-        if init_from_priors:
-            strf = self.sample_from_priors()
-        else:
-            strf = self.copy()
-            
-        if self.stride > 1:
-            nl_layer = -2
-        else:
-            nl_layer = -1
-
-        strf.layers[nl_layer].skip_nonlinearity()
-        strf = strf.fit(input=X, target=Y, backend=fitter,
-                        fitter_options=fitter_options, batch_size=None)
-        strf.layers[nl_layer].unskip_nonlinearity()
-        log.info('Fit stage 2: with static output nonlinearity')
-        strf = strf.fit(input=X, target=Y, backend=fitter,
-                        verbose=0, fitter_options=fitter_options2, batch_size=None)
-
-        ymin, ymax = Y.min(axis=tuple(range(Y.ndim - 1))), Y.max(axis=tuple(range(Y.ndim - 1)))
-        ydelta = (ymax-ymin) * 0.1
-        strf.out_range = [ymin-ydelta, ymax+ydelta]
-
-        return strf
+    # fit_LBHB: inherited from nems.models.base.Model (default options)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: fit_LBHB moved to base Model | date: 2026-11-19]
 
     def get_strf(self, **opts):
         return LNpop_get_strf(self, **opts)
@@ -437,10 +355,13 @@ class LN_pop(Model):
                 d['gaussian']=True
             elif op=='i':
                 d['share_tuning']=False
-            elif op in ['lvl','dexp','relu']:
+            elif op in ['lvl','dexp','relu','relu0']:
                 d['nonlinearity']=op
                 if op=='relu':
                     d['nl_kwargs'] = {'no_shift': False, 'no_offset': False}
+                elif op == 'relu0':
+                    d['nl_kwargs'] = {}
+                    d['nonlinearity'] = 'relu'
             elif op.startswith('l1'):
                 d['regularizer'] = op
             elif op.startswith('l2'):
@@ -1071,17 +992,31 @@ def strf_to_components(strf, binaural=False):
         return ucf[:,0],vcf[0,:]
 
 
-def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01):
+def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01, threshold=None):
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: optional noise floor: zero coefficients with |w| < threshold * RMS(strf) before measuring tuning | date: 2026-12-12]
+    """threshold: None (default, no change) or a multiple of the RMS of all STRF coefficients; coefficients
+    with smaller absolute value are set to 0 before smoothing and measuring tuning."""
     if binaural:
         return get_binaural_strf_tuning(strf, f_min=f_min, f_max=f_max, timestep=timestep)
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: spectral / temporal modulation tuning (wf, wt) from the peak of the modulation power spectrum, measured on the unthresholded STRF | date: 2026-12-14]
+    mps_res = strf_mps_peak(strf, f_min=f_min, f_max=f_max, timestep=timestep)
+    # [AGENT EDIT END]
+    if threshold is not None:
+        strf = np.where(np.abs(strf) < threshold * np.sqrt(np.mean(strf ** 2)), 0, strf)
+    # [AGENT EDIT END]
     # figure out some tuning properties
-    maxoct = int(np.log2(f_max/f_min))
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: exact octave span (was int(log2(f_max/f_min)), bw ~10% low for 200 Hz-20 kHz) and zoomed-sample positions at channel / lag centers (was index/sf and f_min..f_max edges, biasing BF toward the range ends) | date: 2026-12-20]
+    maxoct = np.log2(f_max/f_min)        # octaves spanned by the channels (f_min, f_max = band edges)
 
     sf = 4
     strfsmooth = zoom(strf, sf)
     #strfsmooth = gaussian_filter(strfsmooth, sigma=1)
     #strfsmooth[np.abs(strfsmooth) < strfsmooth.std()/2] = 0
-    ff = np.exp(np.linspace(np.log(f_min), np.log(f_max), strfsmooth.shape[0]))
+    # zoom puts its first / last samples on the first / last channel (lag) centers
+    fpos = np.linspace(0, strf.shape[0] - 1, strfsmooth.shape[0])     # position in channels
+    tpos = np.linspace(0, strf.shape[1] - 1, strfsmooth.shape[1])     # position in lag bins
+    ff = f_min * 2 ** ((fpos + 0.5) * maxoct / strf.shape[0])         # channel-center frequency
+    # [AGENT EDIT END]
     
     onsetbins = int(0.6/timestep*sf)
     mm = np.mean(strfsmooth[:, :onsetbins] * (1*(strfsmooth[:, :onsetbins] > 0)), 1)
@@ -1109,8 +1044,8 @@ def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01)
 
         tt = np.mean(np.abs(strfsmooth[blo:(bhi+1):,:]),axis=0)
         tsum = np.cumsum(tt)/np.sum(tt)
-        latbin = np.argwhere(tsum>=0.25)[0][0]/sf
-        offlatbin = np.argwhere(tsum>=0.65)[0][0]/sf
+        latbin = tpos[np.argwhere(tsum>=0.25)[0][0]]       # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: lag position of the zoomed sample (was index/sf) | date: 2026-12-20]
+        offlatbin = tpos[np.argwhere(tsum>=0.65)[0][0]]
         lat=latbin*timestep
         offlat=offlatbin*timestep
 
@@ -1129,19 +1064,41 @@ def get_strf_tuning(strf, binaural=False, f_min=200, f_max=20000, timestep=0.01)
     res['bf'] = bf # in Hz
     res['lat'] = lat # lat in sec
     res['offlat'] = offlat # offlat in sec
-    res['bfidx'] = bfidx/sf  # in STRF bins
+    res['bfidx'] = fpos[bfidx]  # in STRF bins  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: channel position (was bfidx/sf) | date: 2026-12-20]
     res['latbin'] = latbin # lat in bins
     res['offlatbin'] = offlatbin
     res['bfpos'] = bfpos
     # bw in octaves
-    res['bloidx'] = blo/sf
-    res['bhiidx'] = bhi/sf
+    res['bloidx'] = fpos[blo]   # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: channel positions (were blo/sf, bhi/sf) | date: 2026-12-20]
+    res['bhiidx'] = fpos[bhi]
     res['bw'] = (res['bhiidx'] - res['bloidx']) * stepsize
     res['stepsize'] = stepsize
     res['fcurve'] = fcurve
     res['tcurve'] = tcurve
+    res.update(mps_res)   # [AGENT EDIT 2026-12-14] wf (cyc/oct), wt (Hz): MPS peak of the unthresholded STRF
 
     return res
+
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: MPS-peak modulation tuning for get_strf_tuning (MPS as nems_lbhb pred_code dpc_mps.py) | date: 2026-12-14]
+def strf_mps_peak(strf, f_min=200, f_max=20000, timestep=0.01, npad=128):
+    """Spectral (wf, cycles/octave) and temporal (wt, Hz) modulation at the peak of the STRF's modulation
+    power spectrum, MPS = |fft2(strf / std(strf))|, zero-padded to npad x npad so the peak can fall between the
+    native bins (1/octaves x 1/duration). Searched over wt >= 0 (the MPS of a real filter is point-symmetric);
+    wf is returned as |spectral modulation|, and wf_signed keeps the sign (sweep direction).
+    The DC bin is included, so a single-blob filter peaks at or near (0, 0)."""
+    nf = strf.shape[0]
+    noct = np.log2(f_max / f_min)
+    s = np.std(strf)
+    if not np.isfinite(s) or s == 0:
+        return {'wf': np.nan, 'wt': np.nan, 'wf_signed': np.nan}
+    M = np.fft.fftshift(np.abs(np.fft.fft2(strf / s, s=(npad, npad))))
+    sm = np.fft.fftshift(np.fft.fftfreq(npad, d=noct / nf))
+    tm = np.fft.fftshift(np.fft.fftfreq(npad, d=timestep))
+    half = tm >= 0
+    i, j = np.unravel_index(np.argmax(M[:, half]), M[:, half].shape)
+    return {'wf': float(abs(sm[i])), 'wt': float(tm[half][j]), 'wf_signed': float(sm[i])}
+# [AGENT EDIT END]
 
 def get_binaural_strf_tuning(strf, primary_ear=0, **kwargs):
 
@@ -1197,29 +1154,83 @@ def LNpop_get_tuning(model, channels=None, cell_list=None, layer=2, binaural=Non
     df = df.set_index('cellid')
     return df
 
-def LNpop_get_gabor_tuning(model, channels=None, cell_list=None, layer=2, binaural=None, **fitopts):
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: cache gabor fits in model.meta['gabor_tuning'] (saved in modelspec.json, reloaded automatically); fit only cells missing from the cache; save=True re-saves the model when new fits were added | date: 2026-10-26]
+def LNpop_get_gabor_tuning(model, channels=None, cell_list=None, layer=2, binaural=None,
+                           store=True, save=True, force=False, **fitopts):
+    """Fit 2D Gabor functions to the STRF of each output channel.
+
+    Results are cached in model.meta['gabor_tuning'] (indexed by cellid) with the
+    fit options in model.meta['gabor_tuning_opts']. A later call with the same
+    options returns cached rows and fits only the missing cells. Changing the
+    options, or refitting the model so its STRFs change, discards the cache.
+
+    :param store: if True, cache results in model.meta
+    :param save: if True and new cells were fit, re-save the model to
+        meta['modelpath'] (nems.tools.json.resave_model) so the fits are
+        there on reload
+    :param force: if True, discard the cache and refit
+    :return: DataFrame indexed by cellid, one row per requested channel
+    """
     import pandas as pd
+    from nems.tools.meta_cache import cached_table, array_fingerprint
 
     if cell_list is not None:
         channels = [i for i,c in enumerate(model.meta['cellids']) if c in cell_list]
     if channels is None:
         channels = np.arange(len(model.meta['cellids']))
-    strf = LNpop_get_strf(model, channels=channels, layer=layer)
+    channels = list(channels)
     if binaural is None:
         binaural = is_binaural(model)
+    if 'f_min' not in fitopts.keys():
+        fitopts['f_min'] = model.f_min
+    if 'f_max' not in fitopts.keys():
+        fitopts['f_max'] = model.f_max
+    if 'fs' not in fitopts.keys():
+        fitopts['fs'] = model.fs
+    fitopts['include_offset']=False
+
+    cellids = model.meta.get('cellids', None)
+    if (not store) or (cellids is None):
+        return _LNpop_fit_gabor(model, channels, layer, binaural, fitopts)
+
+    opts = {k: v for k, v in fitopts.items() if k not in ('verbose', 'title')}
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: an explicitly passed fit_gabor_2d default (eg padbins=6) must give the same cache key as omitting it; fs/f_min/f_max/include_offset are always in the key | date: 2026-10-26]
+    import inspect
+    gabor_defaults = {k: p.default for k, p in inspect.signature(fit_gabor_2d).parameters.items()
+                      if p.default is not inspect.Parameter.empty}
+    for k in list(opts):
+        if (k in gabor_defaults) and (k not in ('fs', 'f_min', 'f_max', 'include_offset')):
+            dflt = gabor_defaults[k]
+            if (opts[k] is dflt) or (np.isscalar(opts[k]) and np.isscalar(dflt) and opts[k] == dflt):
+                del opts[k]
+    # [AGENT EDIT END]
+    opts.update({'layer': layer, 'binaural': binaural,
+                 'strf_fingerprint': array_fingerprint(LNpop_get_strf(model, layer=layer))})
+    chan_of = {cellids[c]: c for c in channels}
+    requested = [cellids[c] for c in channels]
+
+    def fit_fn(missing):
+        return _LNpop_fit_gabor(model, [chan_of[m] for m in missing], layer, binaural, fitopts)
+
+    df, n_new = cached_table(model.meta, 'gabor_tuning', opts, requested, fit_fn, force=force)
+    if save and (n_new > 0):
+        from nems.tools.json import resave_model
+        resave_model(model)
+    return df
+
+
+def _LNpop_fit_gabor(model, channels, layer, binaural, fitopts):
+    """Gabor fits for `channels` (no caching). See LNpop_get_gabor_tuning."""
+    import pandas as pd
+
+    strf = LNpop_get_strf(model, channels=channels, layer=layer)
     dlist=[]
     for i, c in enumerate(channels):
+# [AGENT EDIT END]
         if 'cellids' in model.meta.keys():
             res = {'cellid': model.meta['cellids'][c]}
         else:
             res = {'cellid': 'cell'}
-        if 'f_min' not in fitopts.keys():
-            fitopts['f_min'] = model.f_min
-        if 'f_max' not in fitopts.keys():
-            fitopts['f_max'] = model.f_max
-        if 'fs' not in fitopts.keys():
-            fitopts['fs'] = model.fs
-        fitopts['include_offset']=False
         phiopt, E = strf2gabor(strf[:,:,i], binaural=binaural, primary_ear=model.primary_ear,
                                title=res['cellid'], **fitopts)
         if binaural:

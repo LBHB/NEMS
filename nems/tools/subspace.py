@@ -958,6 +958,8 @@ def plot_dpcs(modelspec=None, out_channels=None, cell_list=None,
         out_channels = list(out_channels)
     if (rec is not None) & (stride is None):
         stride = int(rec['stim'].fs/rec['resp'].fs)
+    elif stride is None:
+        stride = 1
 
     dpc = modelspec.meta['dpc']
     dpc_mag = modelspec.meta['dpc_mag'] ** 2
@@ -1188,7 +1190,10 @@ def plot_dpc_rows(modelspec=None, cell_list=None, modelspecln=None, use_val=Fals
 
     orange = [est['resp'].chans.index(c) for c in cell_list]
     log.info(f"{cell_list}: {orange}")
-    spont = modelspec.meta['spont_mean']
+    if 'spont_mean' in modelspec.meta.keys():
+        spont = modelspec.meta['spont_mean']
+    else:
+        spont = np.zeros(est['resp'].shape[0])
 
     if modelspecln is not None:
         from nems.models import LN
@@ -2278,112 +2283,9 @@ def plot_dstrf_example(modelspec=None, modelspec_list=None, D=20, dstrf=None, si
     return {'modelspec': modelspec, 'figures': figures}
 
 
-def histmean2d(a,b,d, bins=10, ax=None, spont=None, ex_pct=0.05,
-               cmap='viridis', vmin=None, vmax=None, zerolines=True,
-               minN=1, flipZ=True, Z=None, add_colorbar=False, av=None, bv=None,
-               show_plot=True, overlap_fraction=1.0):
-    keep = np.isfinite(a) & np.isfinite(b)
-    if av is None:
-        ab = np.percentile(a[keep], [ex_pct, 100 - ex_pct])
-        av = np.linspace(ab[0], ab[1], bins + 1)
-    if bv is None:
-        bb = np.percentile(b[keep], [ex_pct, 100 - ex_pct])
-        bv = np.linspace(bb[0], bb[1], bins + 1)
-    ac = (av[:-1]+av[1:])/2
-    bc = (bv[:-1]+bv[1:])/2
-
-    mmv = np.zeros((bins, bins)) * np.nan
-    N = np.zeros((bins, bins))
-    if Z is None:
-        # Calculate bin widths for overlap calculation
-        a_width = av[1] - av[0]
-        b_width = bv[1] - bv[0]
-
-        # Calculate overlap amounts
-        a_overlap = a_width * overlap_fraction
-        b_overlap = b_width * overlap_fraction
-
-        for i_, a_center in enumerate(ac):
-            for j_, b_center in enumerate(bc):
-                if overlap_fraction > 0:
-                    # Use overlapping windows centered on bin centers
-                    a_half_window = (a_width + a_overlap) / 2
-                    b_half_window = (b_width + b_overlap) / 2
-
-                    a_min = a_center - a_half_window
-                    a_max = a_center + a_half_window
-                    b_min = b_center - b_half_window
-                    b_max = b_center + b_half_window
-
-                    v_ = (a >= a_min) & (a < a_max) & (b >= b_min) & (b < b_max) & np.isfinite(d)
-                else:
-                    # Use original non-overlapping bins
-                    a_min = av[i_]
-                    a_max = av[i_ + 1]
-                    b_min = bv[j_]
-                    b_max = bv[j_ + 1]
-
-                    v_ = (a >= a_min) & (a < a_max) & (b >= b_min) & (b < b_max) & np.isfinite(d)
-
-                if (v_.sum() > 0):
-                    mmv[j_, i_] = np.nanmean(d[v_])
-                    N[j_,i_] = v_.sum()
-
-        if spont is None:
-            # find the zero bin:
-            zi = np.argmin(np.abs(ac))
-            zj = np.argmin(np.abs(bc))
-            spont = mmv[zj, zi]
-        mmv -= spont
-        mmv[N<minN]=np.nan
-        #mmv[np.isnan(mmv)] = 0
-
-        # option to interpolate (not used)
-        # x = (llv[:-1] + llv[1:]) / 2
-        # y = (ttv[:-1] + ttv[1:]) / 2
-        # X, Y = np.meshgrid(x, y)  # 2D grid for interpolation
-        #
-        # valididx = np.isfinite(mm)
-        # interp = LinearNDInterpolator(list(zip(X[valididx], Y[valididx])),
-        #                               mm[valididx], fill_value=np.nanmean(mm))
-
-        # plot heatmaps
-        Z = mmv
-        # Z = interp(X, Y)
-        # zsm = 0.5
-        # Zz = (Z == 0)
-        # Z = gaussian_filter(Z, [zsm, zsm])
-        # Z[Zz] = 0
-
-    if show_plot:
-        if ax is None:
-            f, ax = plt.subplots()
-
-        #cmap='bwr'
-        #cmap='viridis'
-        if (vmin is None) or (vmax is None):
-            vmin, vmax = np.percentile(Z[np.isfinite(Z)], [2, 98])
-            #vmin = -vmax
-            #print(vmin,vmax)
-
-        if flipZ:
-            Z_ = np.flipud(Z)
-        else:
-            Z_ = Z
-        astep=(av[1]-av[0])/2
-        bstep=(bv[1]-bv[0])/2
-        im = ax.imshow(Z_, extent=[av[0]-astep, av[-1]+astep,
-                                   bv[0]-bstep, bv[-1]+bstep],
-                       interpolation='none', aspect='auto', cmap=cmap,
-                       vmin=vmin, vmax=vmax)
-        if add_colorbar:
-            plt.colorbar(im, ax=ax)
-        #ax.contour(ac, bc, N, [minN-0.5], linewidths=0.5)
-        if zerolines:
-            ax.axhline(0, ls='--', lw=0.5, color='gray')
-            ax.axvline(0, ls='--', lw=0.5, color='gray')
-
-    return ac, bc, Z, N
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: histmean2d moved to nems.tools.dstrf | date: 2026-12-18]
+from nems.tools.dstrf import histmean2d  # noqa: E402,F401
+# [AGENT EDIT END]
 
 
 def histscatter2d(a, b, d, N=1000, ax=None, spont=None, ex_pct=0.05,

@@ -54,7 +54,9 @@ def loss_tf_nmse(response, prediction, per_cell=False):
     else:
         mE, sE = tf_nmse(response, prediction, per_cell=per_cell)
 
-        return mE
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: mE has shape (1,) here; return a 0-d scalar loss (same value and gradient). numpy >= 2.5 refuses float() on a 1-element array, which broke the tf backend's float(cost_function(...)) | date: 2026-10-19]
+        return tf.math.reduce_mean(mE)
+        # [AGENT EDIT END]
 
 
 def tf_nmse_shrinkage(response, prediction, shrink_factor=0.5, per_cell=True, thresh=False):
@@ -87,8 +89,9 @@ def tf_nmse_shrinkage(response, prediction, shrink_factor=0.5, per_cell=True, th
 
     mE = tf.cond(tf.math.reduce_any(mE < 1), lambda: shrink(mE, sE, shrink_factor, thresh), lambda: mE)
 
-    if per_cell:
-        mE = tf.math.reduce_mean(mE)
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: per_cell=False gave the overall error with shape (1,); reduce in both cases so the loss is a 0-d scalar (numpy >= 2.5 refuses float() on 1-element arrays) | date: 2026-10-19]
+    mE = tf.math.reduce_mean(mE)
+    # [AGENT EDIT END]
 
     return mE
 
@@ -108,6 +111,14 @@ def tf_nmse(response, prediction, per_cell=False, allow_nan=True):
     s_dyn = tf.shape(prediction)
     n_time = s_dyn[1]
     n_cells = s_static[2] if s_static[2] is not None else s_dyn[2]
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fewer than 10 time bins trims to an empty tensor and silently returns loss=0 (no gradient); fail loudly instead | date: 2026-10-16]
+    _nmse_short_msg = ("tf_nmse needs >= 10 time bins (axis 1) to form 10 jackknife segments; "
+                       "got {}. For (samples, 1, channels) data use a per-sample cost such as "
+                       "'squared_error' or 'binary_crossentropy'.")
+    if s_static[1] is not None and s_static[1] < 10:
+        raise ValueError(_nmse_short_msg.format(s_static[1]))
+    tf.debugging.assert_greater_equal(n_time, 10, message=_nmse_short_msg.format("fewer"))
+    # [AGENT EDIT END]
     n_per = n_time // 10
     n_usable = n_per * 10
     n_drop = n_time%10
@@ -155,6 +166,9 @@ def tf_nmse(response, prediction, per_cell=False, allow_nan=True):
         C = _response.shape[0]
         N = []
         D = []
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: track which segments have any finite response, so only those with no response data are excluded below (not segments where the prediction is NaN) | date: 2026-10-06]
+        V = []
+        # [AGENT EDIT END]
         for i in range(C):
             r = tf.boolean_mask(_response[i], tf.math.is_finite(_response[i]))
             p = tf.boolean_mask(_prediction[i], tf.math.is_finite(_response[i]))
@@ -162,20 +176,32 @@ def tf_nmse(response, prediction, per_cell=False, allow_nan=True):
             squared_error = ((r - p) ** 2)
             N.append(tf.math.reduce_mean(squared_error, axis=-1))
             D.append(tf.math.reduce_mean(r**2, axis=-1))
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: see above | date: 2026-10-06]
+            V.append(tf.size(r) > 0)
+            # [AGENT EDIT END]
         numers = tf.stack(N, 0)
         denoms = tf.stack(D, 0)
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: see above | date: 2026-10-06]
+        has_response = tf.stack(V, 0)
+        # [AGENT EDIT END]
     else:
         squared_error = ((_response - _prediction) ** 2)
         numers = tf.math.reduce_mean(squared_error, axis=-1)
         denoms = tf.math.reduce_mean(_response**2, axis=-1)
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: no response masking in this branch, every segment counts | date: 2026-10-06]
+        has_response = tf.ones_like(numers, dtype=tf.bool)
+        # [AGENT EDIT END]
 
     denoms = tf.where(tf.equal(denoms, 0), tf.ones_like(denoms), denoms)
 
     nmses = (numers / denoms) ** 0.5
     nmses = tf.reshape(nmses, (10,-1))
 
-    # Exclude all-NaN segments (where boolean_mask produced NaN) from the average
-    finite_mask = tf.math.is_finite(nmses)
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: previously masked every non-finite segment, so all-NaN predictions (eg NaN weights) gave loss 0, early stopping kept the NaN weights as "best", and the backend's NaN-loss guard never fired. Now only segments with no finite response are excluded; a NaN prediction where the response is valid makes the loss NaN | date: 2026-10-06]
+    # Exclude segments with no finite response (boolean_mask produced an empty
+    # set -> NaN) from the average. NaN predictions are NOT masked.
+    finite_mask = tf.reshape(has_response, (10, -1))
+    # [AGENT EDIT END]
     safe_nmses = tf.where(finite_mask, nmses, tf.zeros_like(nmses))
     n_finite = tf.reduce_sum(tf.cast(finite_mask, nmses.dtype), axis=0)
     n_finite = tf.maximum(n_finite, 1.0)

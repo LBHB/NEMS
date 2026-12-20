@@ -2,7 +2,10 @@ import numpy as np
 import logging
 
 from nems.registry import layer
-from nems.visualization import plot_layer
+# nems.visualization is imported lazily in Layer.plot() below: visualization
+# imports nems.layers (via visualization.layers -> layers.stp -> layers.base),
+# so a module-level import here is a circular import when nems.layers loads
+# before nems.visualization.
 from nems.tools.arrays import one_or_more_nan
 from .phi import Phi
 from .map import DataMap
@@ -199,6 +202,95 @@ class Layer:
         if name is None:
             name = self.default_name
         return name
+
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: Layer.label / long_label keyword-style labels (used by Model.plot_diagram) | date: 2026-12-20]
+    @property
+    def keyword_head(self):
+        """Keyword registered for this Layer's class, eg 'wc'.
+
+        Found from the class (or its nearest parent class) that defines the
+        registered `from_keyword`, so subclasses selected by an option get
+        their parent's keyword (WeightChannelsGaussian -> 'wc'). Falls back to
+        `name` without a trailing number (wc2 -> wc), then the class name.
+        """
+        from nems.registry import keyword_lib
+        heads = {}
+        for kw, entry in keyword_lib.keywords.items():
+            qualname = getattr(entry.parse, '__qualname__', '')
+            cls_name = qualname.rsplit('.', 1)[0] if '.' in qualname else ''
+            heads.setdefault(cls_name, kw)
+        for cls in type(self).__mro__:
+            if cls is Layer:
+                break
+            if cls.__name__ in heads:
+                return heads[cls.__name__]
+        import re
+        return re.sub(r'\d+$', '', str(self.name)) or type(self).__name__
+
+    def keyword_options(self, long=False):
+        """Keyword options (without the shape) that describe this Layer.
+
+        Subclasses override this to report the options their `from_keyword`
+        understands, eg ['g'] or ['p'] for `wc`.
+
+        Parameters
+        ----------
+        long : bool; default=False.
+            If False, only options that change the layer's parameterization
+            or constraints (eg wc .g, .p). If True, every option needed to
+            rebuild the layer from its keyword, eg regularizers ('l2:4').
+
+        Returns
+        -------
+        list of str
+
+        """
+        if long and getattr(self, 'regularizer', None):
+            return [str(self.regularizer)]
+        return []
+
+    @property
+    def shape_label(self):
+        """Shape in keyword form, eg '18x1x120' ('' if the shape is unset)."""
+        shape = getattr(self, 'shape', None)
+        if shape is None or len(shape) == 0:
+            return ''
+        return 'x'.join(str(int(s)) for s in shape)
+
+    def _keyword_label(self, long):
+        parts = [self.keyword_head]
+        if self.shape_label:
+            parts.append(self.shape_label)
+        return '.'.join(parts + self.keyword_options(long=long))
+
+    @property
+    def label(self):
+        """Short keyword-style label: `<keyword>.<shape>` plus constraint options.
+
+        Examples
+        --------
+        >>> Model.from_keywords('wc.18x1x120.g.l2:4').layers[0].label
+        'wc.18x1x120.g'
+
+        """
+        return self._keyword_label(long=False)
+
+    @property
+    def long_label(self):
+        """Full keyword-style label, with every option (eg regularizers).
+
+        For the common layers (wc, fir, stp, relu, sig, conv2d) this rebuilds
+        an equivalent layer with `Model.from_keywords`. Options set only
+        through the constructor (eg fir include_anticausal) are not shown.
+
+        Examples
+        --------
+        >>> Model.from_keywords('wc.18x1x120.g.l2:4').layers[0].long_label
+        'wc.18x1x120.g.l2:4'
+
+        """
+        return self._keyword_label(long=True)
+    # [AGENT EDIT END]
 
     @property
     def parameter_count(self):
@@ -861,6 +953,7 @@ class Layer:
         >>> layer.plot(output)
         
         """
+        from nems.visualization import plot_layer
         return plot_layer(output, fig=fig, ax=ax, **plot_kwargs)
 
     @property
@@ -1026,7 +1119,8 @@ class Layer:
         """
 
         skip_attrs = ['input', 'output', 'initial_priors', 'initial_bounds', 'shape', '_name', 'default_name', 'model', 'parameters',
-                      'data_map', '_skip_nonlinearity', '_unfrozen_parameters', '_inplace_ok']
+                      'data_map', '_skip_nonlinearity', '_unfrozen_parameters', '_inplace_ok',
+                      '_auto_output']  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: keep Model.from_keywords' auto-named-output flag across save/load (not an __init__ kwarg) | date: 2026-12-20]
         all_attrs = list(self.__dict__.keys())
         save_attrs = [i for i in all_attrs if i not in skip_attrs]
         data = {
@@ -1036,7 +1130,8 @@ class Layer:
                 'bounds': self.bounds, 'name': self.name, 'shape': self.shape,
             },
             'attributes': {k: getattr(self, k) for k in save_attrs},
-            'class_name': type(self).__name__
+            'class_name': type(self).__name__,
+            'auto_output': getattr(self, '_auto_output', False),  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: keep Model.from_keywords' auto-named-output flag across save/load (not an __init__ kwarg) | date: 2026-12-20]
             }
 
         return data
@@ -1069,6 +1164,8 @@ class Layer:
             layer = subclass.from_json()
         else:
             layer = subclass(**json['attributes'], **json['kwargs'])
+        if json.get('auto_output', False):  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: keep Model.from_keywords' auto-named-output flag across save/load (not an __init__ kwarg) | date: 2026-12-20]
+            layer._auto_output = True
             #for k, v in json['attributes'].items():
             #    setattr(layer, k, v)
 

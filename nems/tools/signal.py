@@ -1199,6 +1199,57 @@ class SignalBase:
                 ax.set_ylabel('Trial')
             ax.set_title(f"{self.name} chan {c}")
 
+    # [AGENT EDIT START | agent: claude-sonnet-5 | user: svd | reason: move compute_snr from recording.Recording to signal.SignalBase, using self instead of assuming the 'resp' signal | date: 2026-08-04]
+    def compute_snr(self, snrthr=0.3, permute=False, minreps=2, mask=None, verbose=True):
+        """
+        Estimate per-channel signal-to-noise ratio of this signal from repeated
+        presentations of stimuli matching epochs "^STIM". SNR is normalized so
+        that a completely random (noise-only) response has snr=0 regardless of
+        the number of reps used (minreps).
+
+        :param snrthr: {float} threshold used only for the verbose plot/title
+        :param permute: {bool} if True, shuffle response values before computing
+            snr, to establish a null/noise baseline
+        :param minreps: {int} minimum number of repeats required for an epoch
+            to be included
+        :param verbose: {bool} if True, plot snr per channel
+        :return: {np.array} snr, one value per channel of this signal
+        """
+        val_epochs = self.epoch_names_matching("^STIM", minreps=minreps, mask=mask)
+        rall = self.rasterize().extract_epochs(val_epochs)
+        minreps = np.min([v.shape[0] for k, v in rall.items()])
+        rall = np.concatenate([v[:minreps] for k, v in rall.items()], axis=2)
+        if permute:
+            s = rall.shape
+            x = np.random.permutation(rall.flatten())
+            rall = np.reshape(x, s)
+
+        sig = rall.mean(axis=0, keepdims=True)
+        noise = rall - sig
+        S = sig.std(axis=2).mean(axis=0)
+        N = noise.std(axis=2).mean(axis=0)
+        N[N == 0] = 1
+
+        # raw snr depends on number of reps
+        # normalize so that completely random snr=0
+        # regardless of rep count (aka minreps)
+        scaleby = (minreps - 1) ** 0.5
+
+        snr = (S / N) * scaleby - 1
+
+        if verbose:
+            import matplotlib.pyplot as plt
+
+            plt.figure(figsize=(4, 2))
+            plt.plot(snr, lw=0.5)
+
+            plt.axhline(snrthr, linestyle='--', color='r', lw=0.5)
+            keep_chans = [c for i, c in enumerate(self.chans) if snr[i] > snrthr]
+            plt.title(f"n={len(keep_chans)}/{len(snr)} SNR>{snrthr} (minreps={minreps})")
+
+        return snr
+    # [AGENT EDIT END]
+
 
 class RasterizedSignal(SignalBase):
 
@@ -1387,7 +1438,7 @@ class RasterizedSignal(SignalBase):
     def load_from_streams(csv_stream, json_stream, epoch_stream=None):
         ''' Loads from BytesIO objects rather than files. '''
         # Read the epochs stream if it exists
-        epochs = pd.read_csv(epoch_stream) if epoch_stream else None
+        epochs = _read_epochs(epoch_stream) if epoch_stream else None
         # Read the json metadata
         js = json.load(json_stream)
         # Read the CSV
@@ -2658,10 +2709,60 @@ class PointProcess(SignalBase):
         return epoch_data
 
 
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: moved from nems_db scripts/ftc_demo.py -- fill inter-trial gaps of a rasterized stim with the stim format's own silence representation (eg ACNet silence embedding for acgram) instead of 0; applied by TiledSignal.rasterize | date: 2026-10-19]
+def fill_gaps_with_silence(sig):
+    '''
+    Replace bins of a rasterized signal that fall outside every STIM_ epoch
+    (inter-trial gaps, which a rasterized TiledSignal fills with 0) with the
+    signal's response to silence.
+
+    Silence is the per-channel median, across trials, of the first bin of each
+    PreStimSilence epoch. For acgram (ACNet run with silence_lead=True) that bin
+    is the steady-state silence embedding; for spectrogram-type stim it is ~0.
+
+    Returns sig unchanged if it has no STIM_ epochs or no valid PreStimSilence
+    epochs (at least one bin long, inside a STIM_ epoch).
+    '''
+    epochs = sig.epochs
+    if epochs is None or len(epochs) == 0:
+        return sig
+    # epoch times can be object dtype (eg mixed int/float from event parsing)
+    x = sig.as_continuous()
+    T = x.shape[-1]
+    st = epochs.loc[epochs.name.str.startswith('STIM_')]
+    b0 = np.round(st.start.values.astype(float) * sig.fs).astype(int)
+    b1 = np.round(st.end.values.astype(float) * sig.fs).astype(int)
+    inside = np.zeros(T, dtype=bool)
+    for a, b in zip(b0, b1):
+        inside[a:b] = True
+
+    pre = epochs.loc[epochs.name == 'PreStimSilence']
+    p0 = np.round(pre.start.values.astype(float) * sig.fs).astype(int)
+    p1 = np.round(pre.end.values.astype(float) * sig.fs).astype(int)
+    valid = (p1 > p0) & (p0 < T)
+    p0 = p0[valid]
+    p0 = p0[inside[p0]]
+    if len(p0) == 0 or inside.all():
+        return sig
+
+    silence = np.nanmedian(x[..., p0], axis=-1)
+    x = x.copy()
+    x[..., ~inside] = silence[..., np.newaxis]
+    log.debug(f"{sig.name}: filled {(~inside).sum()} of {T} bins outside STIM_ epochs "
+              f"with median of {len(p0)} PreStimSilence onset bins")
+    return sig._modified_copy(x)
+# [AGENT EDIT END]
+
+
 class TiledSignal(SignalBase):
     '''
     Expects data to be a dictionary of the form:
         {<string>: <ndarray of stim data, two dimensional>}
+
+    rasterize() fills inter-trial gaps with the signal's silence representation
+    (see fill_gaps_with_silence). Disable per call with
+    rasterize(fill_silence=False), or for the signal with
+    meta['fill_silence'] = False.
     '''
     def __init__(self, fs, data, name, recording, chans=None, epochs=None,
                  segments=None, meta=None, safety_checks=True,
@@ -2694,11 +2795,16 @@ class TiledSignal(SignalBase):
             if 'none' != normalization:
                 raise ValueError('normalization not supported for TiledSignal')
 
-    def rasterize(self, fs=None, sparse=False, dtype=None):
+    def rasterize(self, fs=None, sparse=False, dtype=None, fill_silence=None):
         '''
         Create a rasterized version of the signal and return it
 
         fs is not used but in parameters for compatibility with PointProcess
+
+        fill_silence : bool or None
+            fill bins outside STIM_ epochs with the signal's silence
+            representation (fill_gaps_with_silence) rather than 0.
+            None (default): self.meta.get('fill_silence', True)
         '''
         maxtime = np.max(self.epochs["end"])
         maxbin = self.shape[1]
@@ -2717,6 +2823,13 @@ class TiledSignal(SignalBase):
         s = signal._data.copy()
         s[np.isnan(signal._data)] = 0
         signal = signal._modified_copy(s)
+
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fill inter-trial gaps with silence representation by default | date: 2026-10-19]
+        if fill_silence is None:
+            fill_silence = (self.meta or {}).get('fill_silence', True)
+        if fill_silence and not sparse:
+            signal = fill_gaps_with_silence(signal)
+        # [AGENT EDIT END]
 
         return signal
 
@@ -2914,6 +3027,17 @@ def _list_json_files(files):
     csvs = {just_fileroot(f) for f in files if f.endswith('.csv')}
     return list(jsons.intersection(csvs))
 
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: epoch start/end read from .epoch.csv by type inference come back int64 if every value is whole; always float, matching epochs built in memory | date: 2026-10-19]
+def _read_epochs(src):
+    """Epochs DataFrame from an .epoch.csv path or stream, with start/end as float."""
+    epochs = pd.read_csv(src)
+    for col in ('start', 'end'):
+        if col in epochs.columns:
+            epochs[col] = epochs[col].astype(float)
+    return epochs
+# [AGENT EDIT END]
+
+
 def load_signal(basepath):
     '''
     Generic signal loader. Load JSON file, figure out signal type and
@@ -2924,7 +3048,7 @@ def load_signal(basepath):
     epochfilepath = basepath + '.epoch.csv'
     jsonfilepath = basepath + '.json'
     if os.path.isfile(epochfilepath):
-        epochs = pd.read_csv(epochfilepath)
+        epochs = _read_epochs(epochfilepath)
     else:
         epochs = None
     # TODO: reduce code duplication and call load_from_streams
@@ -2998,7 +3122,7 @@ def load_signal_from_streams(data_stream, json_stream, epoch_stream=None):
         csv stream, but this could be an hdf5 file (or something else?)
     '''
     # Read the epochs stream if it exists
-    epochs = pd.read_csv(epoch_stream) if epoch_stream else None
+    epochs = _read_epochs(epoch_stream) if epoch_stream else None
     # Read the json metadata
     js = json.load(json_stream)
     js['dtype'] = js.get('dtype','float')
@@ -3084,7 +3208,7 @@ def load_rasterized_signal(basepath):
         js = json.load(f)
     js['dtype'] = js.get('dtype','float')
     if os.path.isfile(epochfilepath):
-        epochs = pd.read_csv(epochfilepath)
+        epochs = _read_epochs(epochfilepath)
     else:
         epochs = None
     print(js)

@@ -380,7 +380,8 @@ def plot_model(model, input, target=None, target_name=None, n=None,
     if target is not None:
         final_len = target.shape[0]
     else:
-        output = model.predict(input)['output']
+        output = model.predict(input)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: predict returns an array for single-output models | date: 2026-12-20]
+        output = output['output'] if isinstance(output, dict) else output
         final_len = output.shape[0]
 
     iterator = enumerate(zip(layers, parmaxes, subaxes[1:], layer_info))
@@ -426,6 +427,11 @@ def plot_model(model, input, target=None, target_name=None, n=None,
                 if len(layer.coefficients.shape)==2:
                     pax.imshow(layer.coefficients, aspect='auto', interpolation='none', origin='lower', cmap='bwr', vmin=-mm, vmax=mm)
                     #pax.plot(layer.coefficients, lw=0.5)
+                # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: conv2d has 4-D coefficients (time, freq, in, out); flatten all but axis 0 | date: 2026-12-17]
+                elif layer.coefficients.ndim > 3:
+                    c = layer.coefficients.reshape(layer.coefficients.shape[0], -1)
+                    pax.imshow(c, aspect='auto', interpolation='none', origin='lower', cmap='bwr', vmin=-mm, vmax=mm)
+                # [AGENT EDIT END]
                 else:
                     pax.imshow(layer.coefficients[:,0,:], aspect='auto', interpolation='none', origin='lower', cmap='bwr', vmin=-mm, vmax=mm)
                 compact_label(pax, f'coefficients')
@@ -458,7 +464,7 @@ def plot_model(model, input, target=None, target_name=None, n=None,
     if plot_input:
         ax = subaxes[0]
         if isinstance(input, dict):
-            _input = input['input']
+            _input = input.get('input', next(iter(input.values())))  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: named inputs without an 'input' key (tutorial 06): show the first | date: 2026-12-20]
         else:
             _input = input
 
@@ -467,7 +473,7 @@ def plot_model(model, input, target=None, target_name=None, n=None,
         if (len(_input.shape)>1) & (_input.shape[1]>1):
             ax.imshow(_input.T, origin='lower', aspect='auto', interpolation='none', cmap='gray_r')
         else:
-            ax.plot(input)
+            ax.plot(_input)
 
         if show_titles:
             compact_label(ax, 'input')
@@ -546,6 +552,8 @@ def simple_strf(model, fir_idx=1, wc_idx=0, fs=None, title=None, ax=None, fig=No
         Integer index of the FiniteImpulseResponse Layer.
     wc_idx : int; defualt=0.
         Integer index of the WeightChannels Layer, if present.
+    fs : float; optional.
+        Sampling rate (Hz): time lag axis in seconds. Default None: lag in bins.  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: document fs | date: 2026-12-20]
     ax : Matplotlib axes; optional.
         Axis on which to generate the plot.
     fig : Matplotlib Figure; optional.
@@ -557,8 +565,9 @@ def simple_strf(model, fir_idx=1, wc_idx=0, fs=None, title=None, ax=None, fig=No
     
     """
 
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: fs=None crashed plot_strf (int / None); fig was undefined when ax was given | date: 2026-12-20]
     if ax is not None:
-        pass
+        fig = ax.figure
     elif 'nonlinearity' in str(type(model.layers[-1])):
         fig,axs = plt.subplots(1,2)
         ax = axs[0]
@@ -569,9 +578,10 @@ def simple_strf(model, fir_idx=1, wc_idx=0, fs=None, title=None, ax=None, fig=No
         fig, ax = plt.subplots()
 
     fir_layer, wc_layer = model.layers[fir_idx, wc_idx]
-    plot_strf(fir_layer, wc_layer, ax=ax, fs=fs)
-    ax.set_xlabel('Time lag')
-    ax.set_ylabel('Freuqency channel')
+    plot_strf(fir_layer, wc_layer, ax=ax, fs=1 if fs is None else fs)
+    ax.set_xlabel('Time lag (bins)' if fs is None else 'Time lag (s)')
+    ax.set_ylabel('Frequency channel')
+    # [AGENT EDIT END]
     if title is not None:
         fig.suptitle(title)
     return fig
@@ -685,8 +695,15 @@ def plot_layer(output, max_lines=5, fig=None, ax=None, cmap='gray_r',
             # TODO: Do something more useful here.
             print("Too many dimensions to plot")
         elif len(all_outputs)<=max_lines:
-            for output in all_outputs:
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: one label per line; matplotlib >= 3.9 rejects a list label for a single line | date: 2026-12-20]
+            labels = plot_kwargs.pop('label', None)
+            for i, output in enumerate(all_outputs):
+                if isinstance(labels, (list, tuple)):
+                    plot_kwargs['label'] = labels[i] if i < len(labels) else None
+                elif labels is not None:
+                    plot_kwargs['label'] = labels
                 ax.plot(output, **plot_kwargs)
+            # [AGENT EDIT END]
         else:
             all_outputs = np.reshape(output, (output.shape[0],-1))
             ax.imshow(all_outputs.T, origin='lower', interpolation='none', aspect='auto', cmap=cmap)
@@ -981,64 +998,215 @@ def plot_dpcs(dpca, ax=None, title="DSTRF PC", xunits='Bins'):
     ax.text(ax.get_xlim()[0], ax.get_ylim()[1], 'DPCAs', va='top', bbox=_TEXT_BBOX)
     return ax
 
-def plot_dpcs_comparison(model, input, t_skip=20, title="DPCA Comparisons", xunits='Bins', **dstrf_kwargs):
-    """
-    Using PCA's and DSTRF's to plot PC adjustments over fit data
-    and see PC of overall DSTRF's. Returns base GridSpec
+# [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: removed plot_dpcs_comparison (broken since compute_dpcs returned a tuple; redundant with plot_dstrf, nems.tools.dstrf plots and tutorial 12) | date: 2026-12-20]
 
-    pc_len and t_steps allow for optimized and excitatory PCA's,
-    modify these values to create faster dpca's or more relevant dpca's
-    
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: block diagram of a model's layers (Model.plot_diagram) | date: 2026-12-19]
+def _layer_out_channels(layer):
+    """Number of output channels of a layer, from the last entry of its shape."""
+    shape = getattr(layer, 'shape', None)
+    if shape is None or len(shape) == 0:
+        return None
+    return int(shape[-1])
+
+
+def _layer_label(layer):
+    """Two-line label from Layer.long_label: keyword + shape, then options."""
+    line1 = '.'.join([layer.keyword_head] + ([layer.shape_label] if layer.shape_label else []))
+    opts = layer.keyword_options(long=True)
+    return line1 + ('\n.' + '.'.join(opts) if opts else '')
+
+
+# Layers whose gain depends on recent input (feedback-like adaptation): drawn
+# in their own color, apart from static nonlinearities.
+_ADAPTIVE_LAYERS = ('ShortTermPlasticity',)
+
+
+# Stand-in sizes for the N (input channels) and R (output units) placeholders
+# of a keyword string; odd values so they can be found again in layer shapes.
+_N_SENTINEL, _R_SENTINEL = 9967, 9973
+
+
+def _model_from_placeholder_keywords(keywords):
+    """Model from a keyword string that may use N / R for its sizes.
+
+    N and R in the shape option of each keyword (eg `wc.Nx1x90`, `wc.120xR`,
+    `dexp.R`) are replaced by sentinel sizes, which plot_model_diagram turns
+    back into 'N' / 'R'.
+    """
+    import re
+    from nems import Model
+
+    def sub(opt):
+        if re.fullmatch(r'[0-9NR]+(x[0-9NR]+)*', opt):
+            return opt.replace('N', str(_N_SENTINEL)).replace('R', str(_R_SENTINEL))
+        return opt
+
+    kws = []
+    for kw in keywords.split('-'):
+        head, *opts = kw.split('.')
+        kws.append('.'.join([head] + [sub(o) for o in opts]))
+    return Model.from_keywords('-'.join(kws))
+
+
+def plot_model_diagram(model, ax=None, input_channels=None, scale='linear',
+                       min_height=0.12, box_width=0.55, gap=0.45,
+                       fontsize=8, title=None, show_counts=True,
+                       n_scale=32, r_shrink=0.9, symbols=False):
+    """Block diagram of a model's layers, left to right.
+
+    Each layer is a box whose height is proportional to its number of output
+    channels (the last entry of `layer.shape`); the first box is the model
+    input. Boxes are labeled with the layer's keyword head, shape and options
+    (eg `.g` Gaussian, `.p` positive-only, regularizer `l2:4`, STP `u2`),
+    written vertically inside the box when it fits, otherwise below it.
+    Linear layers are blue, static nonlinearities orange, and adaptive
+    layers with history-dependent gain (STP, a kind of feedback) green.
+
+    Layers are drawn in `model.layers` order; branching data maps
+    (multiple inputs/outputs) are not shown.
+
     Parameters
     ----------
-    model: Model
-        Fitted Model object to be used for DSTRF and predictions
-    input: np.ndarray
-        Input data to be used for prediction and DSTRF
-    t_skip: Int
-        How many input values to repeatedly skip over when creating a full dstrf
-    t_len: Int
-        Length of the input you wish to fully process for full dstrf
-    title: String
-        Suptitle for the plot figure
-    xunits: String
-        Unit value name to append to x_label
-    
+    model : nems.models.base.Model or str
+        A model, or a keyword string (eg `'wc.Nx1x90.g-fir.15x1x90-wc.90xR-dexp.R'`).
+        In a keyword string, an unspecified input size N is labeled 'N' and
+        drawn as if it were `n_scale` channels; an unspecified output size R
+        is labeled 'R' and drawn at `r_shrink` times the height of the
+        layer before it (later R layers keep that height).
+    ax : matplotlib.axes.Axes, optional
+        Axes to draw in. If None, a new figure is made.
+    input_channels : int, optional
+        Number of input channels. Default: first dimension of the first
+        layer's shape.
+    scale : {'linear', 'sqrt', 'log'}
+        How channel count maps to box height.
+    min_height : float
+        Smallest box height, as a fraction of the tallest.
+    box_width, gap : float
+        Box width and space between boxes (the tallest box has height 1).
+    fontsize : float
+    title : str, optional
+    show_counts : bool
+        Write the channel count above each box.
+    n_scale : int
+        Channel count used to size boxes of N channels.
+    r_shrink : float
+        Height of the first R box relative to the box before it.
+    symbols : bool
+        For a built model, label the input count 'N=<n>' and the output count
+        of the last layer, and of the layers just before it with the same
+        size, 'R=<r>'. Box heights stay true to the numbers. Ignored for a
+        keyword string, which already shows N and R.
+
+    Returns
+    -------
+    ax : matplotlib.axes.Axes
+
     """
-    # We need to define D before we can create any time indexes for our DSTRF
-    D=25
-    if dstrf_kwargs['D']:
-        D = dstrf_kwargs['D']
+    from matplotlib.patches import FancyBboxPatch
 
-    t_indexes = np.arange(D, len(input), t_skip)
-    pred_model = model.predict(input)
+    if isinstance(model, str):
+        model = _model_from_placeholder_keywords(model)
+    layers = list(model.layers)
+    if input_channels is None:
+        shape0 = getattr(layers[0], 'shape', None)
+        input_channels = int(shape0[0]) if shape0 else None
 
-    full_dstrf = model.dstrf(input, t_indexes=t_indexes, **dstrf_kwargs)
-    short_dstrf = model.dstrf(input, **dstrf_kwargs)
+    blocks = [('input', input_channels, 'input')]
+    for layer in layers:
+        if type(layer).__name__ in _ADAPTIVE_LAYERS:
+            kind = 'adapt'
+        elif layer.is_nonlinearity:
+            kind = 'nl'
+        else:
+            kind = 'lin'
+        blocks.append((_layer_label(layer), _layer_out_channels(layer), kind))
 
-    full_dpca = compute_dpcs(full_dstrf)
-    short_dcpa = compute_dpcs(short_dstrf)
+    def _sym(text):
+        return (str(text).replace(str(_N_SENTINEL), 'N')
+                .replace(str(_R_SENTINEL), 'R'))
 
-    # Base gridspec to subspec our graphs below
-    fig = plt.figure()
-    base_gs = gridspec.GridSpec(4, 1, figure=fig)
-    fig.supxlabel(f'Time({xunits})')
-    fig.suptitle(title)
+    raw = [b[1] for b in blocks]
+    is_r = [n == _R_SENTINEL for n in raw]
+    counts = np.array([n_scale if n == _N_SENTINEL else (n or 1) for n in raw],
+                      dtype=float)
+    f = {'linear': lambda x: x, 'sqrt': np.sqrt, 'log': np.log1p}[scale]
+    known = ~np.array(is_r)
+    heights = np.ones(len(blocks))
+    heights[known] = np.maximum(f(counts[known]) / f(counts[known]).max(), min_height)
+    for i in range(1, len(blocks)):
+        if is_r[i]:
+            heights[i] = heights[i - 1] if is_r[i - 1] else r_shrink * heights[i - 1]
+    count_text = [_sym(n) if n else n for n in raw]
+    if symbols and not any(n in (_N_SENTINEL, _R_SENTINEL) for n in raw):
+        if raw[0]:
+            count_text[0] = f'N={raw[0]}'
+        r_out = raw[-1]
+        i = len(raw) - 1
+        while i > 0 and raw[i] == r_out and r_out:
+            count_text[i] = f'R={r_out}'
+            i -= 1
+    blocks = [(_sym(label), c, kind) for (label, n, kind), c in zip(blocks, count_text)]
 
-    # Input, PCA's, and DPCA graphs added to our base gridspec
-    gs = [base_gs[x].subgridspec(1,1) for x in range(base_gs.get_geometry()[0]-1)]
-    gs.append(base_gs[3].subgridspec(1, short_dcpa['pcs'].shape[1]))
-    gs_ax = [fig.add_subplot(y[0,0]) for y in gs]
-    gs_ax.append(fig.add_subplot(gs[3][:, :]))
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(1 + 0.9 * len(blocks), 2.6))
+    fig = ax.figure
+    colors = {'input': ('#e8e8e8', '#777777'), 'lin': ('#cfe3f3', '#0173b2'),
+              'nl': ('#fbe1c0', '#de8f05'), 'adapt': ('#c9ebdf', '#029e73')}
 
-    input_plot = plot_data(input, ax=gs_ax[0], title="Input", imshow=True, figure_kwargs={'show_x': True,'legend':False, 'y_label': 'Hz'}, display_ratio=1.0)
-    predict_plot = plot_data(pred_model, title='Prediction', ax=gs_ax[1], figure_kwargs={'legend':False, 'margins':(0, 999), 'show_x': True}, display_ratio=1.0)
-    dpca_plot = plot_dpcs(full_dpca, ax=gs_ax[2])
+    xs = np.arange(len(blocks)) * (box_width + gap)
+    boxes, texts = [], []
+    for x, h, (label, n, kind) in zip(xs, heights, blocks):
+        face, edge = colors[kind]
+        box = FancyBboxPatch((x, -h / 2), box_width, h,
+                             boxstyle='round,pad=0,rounding_size=0.04',
+                             facecolor=face, edgecolor=edge, lw=1.2)
+        ax.add_patch(box)
+        boxes.append((x, h))
+        texts.append(ax.text(x + box_width / 2, 0, label, rotation=90,
+                             ha='center', va='center', fontsize=fontsize,
+                             multialignment='center'))
+        if show_counts and n:
+            ax.text(x + box_width / 2, h / 2 + 0.03, str(n), ha='center',
+                    va='bottom', fontsize=fontsize, color='0.3')
+    for x0, x1 in zip(xs[:-1], xs[1:]):
+        ax.annotate('', xy=(x1, 0), xytext=(x0 + box_width, 0),
+                    arrowprops=dict(arrowstyle='->', color='0.4', lw=1))
 
-    # DSTRF heatmaps
-    for idx, ax in enumerate(gs[3].subplots()):
-        data = np.fliplr(short_dcpa['pcs'][0,idx,:,:])
-        plot_data(data, ax=ax, ds_imshow=True, title=f'DPCA: {idx}', figure_kwargs={'legend':False, 'show_x':False}, display_ratio=1.0)
+    ax.set_xlim(xs[0] - 0.15, xs[-1] + box_width + 0.15)
+    ax.set_ylim(-0.62, 0.62)
+    ax.set_aspect('equal')
+    ax.axis('off')
+    if title:
+        ax.set_title(title, fontsize=fontsize + 1)
 
-    fig.tight_layout()
-    return base_gs
+    # A label that doesn't fit inside its box first shrinks (down to 75% of
+    # fontsize), then moves below the box (rotated, top-aligned).
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    inv = ax.transData.inverted()
+
+    def _extent(t):
+        bb = t.get_window_extent(renderer=renderer)
+        (x0, y0), (x1, y1) = inv.transform([[bb.x0, bb.y0], [bb.x1, bb.y1]])
+        return x1 - x0, y1 - y0
+
+    low = -0.62
+    for (x, h), t in zip(boxes, texts):
+        fits = False
+        for fs in np.linspace(fontsize, 0.75 * fontsize, 4):
+            t.set_fontsize(fs)
+            w, ht = _extent(t)
+            if ht <= h * 0.92 and w <= box_width * 0.95:
+                fits = True
+                break
+        if not fits:
+            t.set_fontsize(fontsize)
+            w, ht = _extent(t)
+            t.set_position((x + box_width / 2, -h / 2 - 0.04))
+            t.set_va('top')
+            low = min(low, -h / 2 - 0.04 - ht - 0.03)
+    ax.set_ylim(low, 0.62)
+    return ax
+# [AGENT EDIT END]

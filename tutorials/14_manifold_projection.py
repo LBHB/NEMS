@@ -1,36 +1,66 @@
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: switch from the deprecated nems.tools.mapping CNN to ACNet | date: 2026-12-20]
 """
 NEMS demo 14: Manifold Projection
 
-Project a waveform into the manifold defined as the penultimate layer of a population CNN
-encoding model fit to a large A1 dataset. The resulting projection will provide a
-cortical representation of the sound.
+Project a sound into the "manifold" of auditory cortex: the shared layer of a
+population encoding model fit to many A1/PEG neurons, just before the
+neuron-specific readout. The projection is a cortical representation of the
+sound that does not depend on any one neuron.
 
-Script assumes that interactive matplotlib plotting is enabled.
+The model is ACNet (`nems.models.load_acnet`), a residual CNN fit to ~3000
+ferret auditory cortex units. `get_embeddings` takes a wav file path or a
+(waveform, fs) pair, makes the matching gammatone spectrogram (level-normalized
+to 65 dB SPL, the level of the training sounds) and returns the (T, 200)
+embedding at 100 Hz. Tutorial 17 covers more of the ACNet API (precomputed
+spectrograms, versions, plotting details).
+
+This tutorial used to use `nems.tools.mapping` (a smaller population CNN
+downloaded from S3, 120-dim projection). That module is deprecated but still
+works, for reproducing older results:
+
+    from nems.tools import mapping
+    modelspec = mapping.load_mapping_model(name='CNN-32')
+    projection = mapping.project(modelspec, w=w, fs=fs, verbose=False)
 """
+import os
+
 import matplotlib.pyplot as plt
+import numpy as np
 
 import nems
-from nems.tools import mapping
+from nems.models import load_acnet
+from nems.tools.demo_data.file_management import datapath
 
-# load the model used for projection. If it doesn't exist, download it from AWS S3 server
-modelname='CNN-32'  # could also be CNN-18 for model that uses 18 channel spectrogram
-modelspec = mapping.load_mapping_model(name=modelname)
+FIGDIR = os.environ.get('NEMS_TUTORIAL_FIGDIR')  # if set, save the figure there instead of showing it
 
-# any wav file can be loaded here. All we need is the waveform and sampling rate (fs)
-wavfile = 'woman_speaking.wav'
-fs, w = nems.load_demo(wavfile)
+# Demo sound (downloaded with the other demo files)
+wav_path = datapath / 'woman_speaking.wav'
+if not wav_path.is_file():
+    nems.download_demo()
 
-# One important consideration is that the waveform amplitude is scaled to a range that
-# makes sense to the model. Here we adjust to 65 dB RMS, which is the level of sounds
-# that were used to fit the model.
-OveralldB = 65
-w = w * 3.519 / w.std()  # normalize to 80 dB RMS
-# rescale to OveralldB
-sf = 10 ** ((80 - OveralldB) / 20)
-w /= sf
+# ACNet with its released weights (v1.0; also 'v2.0', 'v2.1')
+model = load_acnet()
 
-# if verbose, mapping.project will generate a figure and return the handle in a tuple.
-projection, f = mapping.project(modelspec, w=w, fs=fs, verbose=True)
+# silence_lead=True starts the model from its steady-state response to silence,
+# avoiding an edge transient in the first ~300 ms.
+emb = model.get_embeddings(str(wav_path), silence_lead=True)      # (T, 200)
+gtg = model._to_gtg(str(wav_path))                                 # the spectrogram it saw
+print(f'spectrogram {gtg.shape}, embedding {emb.shape} at {model.fs_gtg:.0f} Hz')
 
-# if plot does not appear, run:
-# plt.show()
+# Plot, with embedding dimensions sorted by activity
+order = np.argsort(-(emb ** 2).sum(axis=0))
+dur = gtg.shape[0] / model.fs_gtg
+fig, ax = plt.subplots(2, 1, figsize=(7, 4.5), sharex=True, gridspec_kw={'height_ratios': [1, 2]})
+ax[0].imshow(gtg.T, origin='lower', aspect='auto', cmap='gray_r', extent=(0, dur, 0, gtg.shape[1]))
+ax[0].set(ylabel='channel\n(low to high freq)', title='woman_speaking.wav: gammatone spectrogram')
+ax[1].imshow(emb[:, order].T, origin='lower', aspect='auto', cmap='gray_r', extent=(0, dur, 0, emb.shape[1]))
+ax[1].set(ylabel='ACNet dimension\n(sorted by activity)', xlabel='time (s)', title='ACNet manifold projection')
+fig.tight_layout()
+
+if FIGDIR:
+    os.makedirs(FIGDIR, exist_ok=True)
+    fig.savefig(os.path.join(FIGDIR, '14_manifold_projection.png'), dpi=150)
+    print(f'figure saved in {FIGDIR}')
+else:
+    plt.show()
+# [AGENT EDIT END]

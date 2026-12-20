@@ -1,4 +1,3 @@
-# TODO: This entire document
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -30,12 +29,12 @@ response_test = test_dict['response'][:,[cid]]
 ###########################
 
 # Tensorflow options
-options = {'cost_function': 'squared_error', 'early_stopping_delay': 50, 'early_stopping_patience': 10,
+tf_options = {'cost_function': 'squared_error', 'early_stopping_delay': 50, 'early_stopping_patience': 10,
                   'early_stopping_tolerance': 1e-3, 'validation_split': 0,
                   'learning_rate': 5e-3, 'epochs': 2000}
 
 # Scipy options
-options = {'options': {'maxiter': 100, 'ftol': 1e-4}}
+scipy_options = {'options': {'maxiter': 100, 'ftol': 1e-4}}  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: two example option sets no longer overwrite one variable | date: 2026-12-20]
 
 # NOTE: We also recommend exploring Tensorflow and Scipy's fitter options in their own documentation for
 # specific options
