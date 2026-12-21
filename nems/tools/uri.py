@@ -238,8 +238,8 @@ def save_resource(uri, data=None, json=None):
                 if r.status_code != 200:
                     err = 'HTTP PUT failed. Got {}: {}'.format(r.status_code,
                                                                r.text)
-            except:
-                err = 'Unable to connect; is the host ok and URI correct?'
+            except Exception as e:   # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: report the real error (a failed 600 MB upload showed only this message) | date: 2026-12-21]
+                err = f'Unable to connect; is the host ok and URI correct? ({e!r})'
             if err:
                 log.warn(err)
                 raise ConnectionError(err)
@@ -258,8 +258,8 @@ def save_resource(uri, data=None, json=None):
                 if r.status_code != 200:
                     err = 'HTTP PUT failed. Got {}: {}'.format(r.status_code,
                                                                r.text)
-            except:
-                err = 'Unable to connect; is the host ok and URI correct?'
+            except Exception as e:   # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: report the real error (a failed 600 MB upload showed only this message) | date: 2026-12-21]
+                err = f'Unable to connect; is the host ok and URI correct? ({e!r})'
             if err:
                 log.warn(err)
                 raise ConnectionError(err)
