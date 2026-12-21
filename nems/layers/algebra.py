@@ -70,6 +70,24 @@ class SwapDims(Layer):
 
         return SwapDimsTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping SwapDims."""
+        del device, dtype
+        import torch
+
+        dim1 = int(self.dim1)
+        dim2 = int(self.dim2)
+
+        class SwapDimsTorch(torch.nn.Module):
+            def forward(self, inputs):
+                if inputs.ndim >= 4:
+                    d1, d2 = dim1 + 1, dim2 + 1
+                else:
+                    d1, d2 = dim1, dim2
+                return torch.movedim(inputs, (d1, d2), (d2, d1))
+
+        return SwapDimsTorch()
+
     @property
     def plot_options(self):
         """Add legend at right of plot, with default formatting.
@@ -168,6 +186,49 @@ class ConcatSkip(WeightChannels):
 
         return ConcatSkipTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping ConcatSkip."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        coefficients_np = np.asarray(self.coefficients, dtype=np.float32)
+        is_frozen = self.parameters['coefficients'].is_frozen
+        axis = int(self.axis)
+
+        class ConcatSkipTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                self.coefficients = torch.nn.Parameter(
+                    torch.tensor(coefficients_np, dtype=dtype, device=device),
+                    requires_grad=not is_frozen,
+                )
+
+            def forward(self, *inputs):
+                if (len(inputs) == 1) and isinstance(inputs[0], (list, tuple)):
+                    inputs = tuple(inputs[0])
+                if len(inputs) < 2:
+                    raise ValueError(
+                        f"ConcatSkip expects at least 2 inputs, got {len(inputs)}."
+                    )
+
+                stepsize = int(self.coefficients.shape[1] / (len(inputs) - 1))
+                outputs = [inputs[0]]
+                for i, inp in enumerate(inputs[1:]):
+                    coef_slice = self.coefficients[
+                        : inp.shape[-1], (i * stepsize) : ((i + 1) * stepsize)
+                    ]
+                    outputs.append(
+                        torch.tensordot(inp, coef_slice, dims=([inp.ndim - 1], [0]))
+                    )
+                dim = axis + 1 if inputs[0].ndim >= 3 else axis
+                return torch.cat(outputs, dim=dim)
+
+        return ConcatSkipTorch()
+
 
 class ConcatSignals(Layer):
 
@@ -228,6 +289,32 @@ class ConcatSignals(Layer):
 
         return ConcatSignalsTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping ConcatSignals."""
+        del device, dtype
+        import torch
+
+        axis = int(self.axis)
+        compute_sum = bool(self.compute_sum)
+
+        class ConcatSignalsTorch(torch.nn.Module):
+            def forward(self, *inputs):
+                if (len(inputs) == 1) and isinstance(inputs[0], (list, tuple)):
+                    inputs = tuple(inputs[0])
+                if len(inputs) == 0:
+                    raise ValueError("ConcatSignalsTorch requires at least one input tensor.")
+
+                first = inputs[0]
+                dim = axis + 1 if first.ndim >= 3 else axis
+                if compute_sum:
+                    merged = [first]
+                    for tensor in inputs[1:]:
+                        merged.append(torch.sum(tensor, dim=dim, keepdim=True))
+                    return torch.cat(merged, dim=dim)
+                return torch.cat(list(inputs), dim=dim)
+
+        return ConcatSignalsTorch()
+
 
 class MultiplySignals(Layer):
 
@@ -267,6 +354,23 @@ class MultiplySignals(Layer):
                 return tf.math.multiply(inputs[0], inputs[1])
 
         return MultiplySignalsTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping MultiplySignals."""
+        del device, dtype
+        import torch
+
+        class MultiplySignalsTorch(torch.nn.Module):
+            def forward(self, *inputs):
+                if (len(inputs) == 1) and isinstance(inputs[0], (list, tuple)):
+                    inputs = tuple(inputs[0])
+                if len(inputs) != 2:
+                    raise ValueError(
+                        f"MultiplySignalsTorch expects exactly 2 inputs, got {len(inputs)}."
+                    )
+                return inputs[0] * inputs[1]
+
+        return MultiplySignalsTorch()
 
 
 class ApplyHRTF(Layer):
@@ -337,6 +441,29 @@ class ApplyHRTF(Layer):
 
         return ApplyHRTFTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping ApplyHRTF."""
+        del device, dtype
+        import torch
+
+        class ApplyHRTFTorch(torch.nn.Module):
+            def forward(self, input1, input2):
+                if input1.shape[-2] == 2:
+                    x = torch.cat((input1[..., 0, :], input1[..., 1, :]), dim=-2)
+                    x = x * input2[..., None]
+                else:
+                    x = input1 * input2[..., None]
+
+                m = int(x.shape[-2] / 2)
+                x = x[..., :m, :] + x[..., m:, :]
+                x = torch.reshape(
+                    torch.swapaxes(x, -1, -2),
+                    (x.shape[0], x.shape[1] * x.shape[2]),
+                )
+                return x
+
+        return ApplyHRTFTorch()
+
 
 class MultiplyByExp(Layer):
 
@@ -365,6 +492,23 @@ class MultiplyByExp(Layer):
                 return tf.math.multiply(inputs[0], tf.math.exp(inputs[1]))
 
         return MultiplyByExpTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping MultiplyByExp."""
+        del device, dtype
+        import torch
+
+        class MultiplyByExpTorch(torch.nn.Module):
+            def forward(self, *inputs):
+                if (len(inputs) == 1) and isinstance(inputs[0], (list, tuple)):
+                    inputs = tuple(inputs[0])
+                if len(inputs) != 2:
+                    raise ValueError(
+                        f"MultiplyByExp expects exactly 2 inputs, got {len(inputs)}."
+                    )
+                return inputs[0] * torch.exp(inputs[1])
+
+        return MultiplyByExpTorch()
 
 
 class ApplyHRTFGainLayer(Layer):
@@ -535,19 +679,27 @@ class ApplyHRTFGainLayer(Layer):
                 # Expect 3 inputs: [hrtf_gains, distance_gains, stim]
                 hrtf_gains, distance_gains, stim = inputs
 
-                # Handle extra sample dimension during training
-                if len(hrtf_gains.shape) == 3:
-                    hrtf_gains = hrtf_gains[0]  # Remove sample dimension
+                # Preserve true batch dimension; only promote unbatched inputs.
+                if len(hrtf_gains.shape) == 2:
                     hrtf_gains = tf.expand_dims(hrtf_gains, 0)
-                if len(distance_gains.shape) == 4:
-                    distance_gains = distance_gains[0]  # Remove sample dimension
+                elif len(hrtf_gains.shape) != 3:
+                    raise ValueError(
+                        "ApplyHRTFGainLayerTF expects hrtf_gains rank 2 or 3."
+                    )
+
+                if len(distance_gains.shape) == 3:
                     distance_gains = tf.expand_dims(distance_gains, 0)
-                elif len(distance_gains.shape) == 3:
-                    # (time, sources, ears) -> (1, time, sources, ears)
-                    distance_gains = tf.expand_dims(distance_gains, 0)
-                if len(stim.shape) == 3:
-                    stim = stim[0]  # Remove sample dimension
+                elif len(distance_gains.shape) != 4:
+                    raise ValueError(
+                        "ApplyHRTFGainLayerTF expects distance_gains rank 3 or 4."
+                    )
+
+                if len(stim.shape) == 2:
                     stim = tf.expand_dims(stim, 0)
+                elif len(stim.shape) != 3:
+                    raise ValueError(
+                        "ApplyHRTFGainLayerTF expects stim rank 2 or 3."
+                    )
 
                 batch_size = tf.shape(stim)[0]
                 time_steps = tf.shape(stim)[1]
@@ -587,3 +739,67 @@ class ApplyHRTFGainLayer(Layer):
                 return binaural_output
 
         return ApplyHRTFGainLayerTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build torch equivalent of HRTF gain application layer."""
+        del device, dtype
+        import torch
+
+        freq_bins = int(self.freq_bins)
+        num_sources = int(self.num_sources)
+
+        class ApplyHRTFGainLayerTorch(torch.nn.Module):
+            def forward(self, hrtf_gains, distance_gains, stim):
+                squeeze_batch = False
+                if stim.ndim == 2:
+                    stim = stim.unsqueeze(0)
+                    squeeze_batch = True
+                if hrtf_gains.ndim == 2:
+                    hrtf_gains = hrtf_gains.unsqueeze(0)
+                if distance_gains.ndim == 2:
+                    distance_gains = distance_gains.unsqueeze(0)
+                elif distance_gains.ndim == 3:
+                    distance_gains = distance_gains.unsqueeze(0)
+
+                batch_size, time_steps, total_channels = stim.shape
+                expected_channels = num_sources * freq_bins
+                if total_channels != expected_channels:
+                    raise ValueError(
+                        f"Expected {expected_channels} channels, got {total_channels}"
+                    )
+
+                expected_hrtf_channels = num_sources * 2 * freq_bins
+                if hrtf_gains.shape[-1] != expected_hrtf_channels:
+                    raise ValueError(
+                        f"Expected {expected_hrtf_channels} HRTF channels, "
+                        f"got {hrtf_gains.shape[-1]}"
+                    )
+
+                hrtf_gains_reshaped = hrtf_gains.reshape(
+                    batch_size, time_steps, num_sources, 2, freq_bins
+                )
+                hrtf_gains_proper = hrtf_gains_reshaped.permute(0, 1, 2, 4, 3)
+                spectrograms = stim.reshape(batch_size, time_steps, num_sources, freq_bins)
+
+                distance_gains_expanded = distance_gains.unsqueeze(3)
+                distance_gains_broadcast = distance_gains_expanded.expand(
+                    batch_size, time_steps, num_sources, freq_bins, 2
+                )
+                total_gains_db = hrtf_gains_proper + distance_gains_broadcast
+
+                squared_spectrograms = spectrograms.pow(2)
+                linear_gains = torch.pow(10.0, total_gains_db / 10.0)
+                spatialized_power = squared_spectrograms.unsqueeze(-1) * linear_gains
+
+                summed_power = spatialized_power.sum(dim=2)
+                rms_output = torch.sqrt(summed_power + 1e-12)
+
+                left_ear = rms_output[..., 0]
+                right_ear = rms_output[..., 1]
+                binaural_output = torch.cat([right_ear, left_ear], dim=-1)
+
+                if squeeze_batch:
+                    binaural_output = binaural_output[0]
+                return binaural_output
+
+        return ApplyHRTFGainLayerTorch()

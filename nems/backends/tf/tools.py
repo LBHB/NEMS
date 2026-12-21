@@ -1,4 +1,5 @@
 import logging
+import copy
 
 import numpy as np
 import tensorflow as tf
@@ -19,7 +20,7 @@ class simple_generator(tf.keras.utils.Sequence):
             self.input_names = list(X.keys())
             self.X = X
         else:
-            self.X = {'input', X}
+            self.X = {'input': X}
             self.input_names = ['input']
         self.Y = Y
         self.output_name = 'output'
@@ -72,4 +73,3 @@ class simple_generator(tf.keras.utils.Sequence):
         y = self.Y[indexes]
             
         return X, y
-

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Backend Fit Smoke"
+  short_description: "Quick ferret-data backend fit validation."
+  default_prompt: "Validate one backend fit on ferret data and report pass/fail metrics."

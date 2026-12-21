@@ -7,13 +7,27 @@ from ..base import Backend, FitResults
 
 class SciPyBackend(Backend):
     """Default backend: just passthrough NEMS model methods except fit."""
-    def _build(self, data=None, eval_kwargs=None, **backend_options):
+    def _build(
+        self,
+        data=None,
+        eval_kwargs=None,
+        prepared_input=None,
+        backend_payload=None,
+        **backend_options,
+    ):
         """Duplicate reference to `SciPyBackend.nems_model`."""
+        del data, eval_kwargs, prepared_input, backend_payload, backend_options
         # This is the default backend, so there's nothing to build.
         # SciPyBackend.model and .nems_model are the same.
         return self.nems_model
 
-    def _fit(self, data, eval_kwargs=None, cost_function='nmse',
+    def _fit(
+        self,
+        data,
+        eval_kwargs=None,
+        prepared_input=None,
+        backend_payload=None,
+        cost_function='nmse',
              epochs=1, verbose=1, log_spacing=5, **fitter_options):
         """Fit a Model using `scipy.optimize.minimize`.
 
@@ -58,6 +72,7 @@ class SciPyBackend(Backend):
         nems.models.base.Model.fit
 
         """
+        del prepared_input, backend_payload
 
         if eval_kwargs is None: eval_kwargs = {}
         eval_kwargs['use_existing_maps'] = True
@@ -111,7 +126,7 @@ class SciPyBackend(Backend):
 
     def predict(self, input, **eval_kwargs):
         """Alias for `SciPyBackend.nems_model.predict`."""
-        self.nems_model.predict(input, **eval_kwargs)
+        return self.nems_model.predict(input, **eval_kwargs)
 
 
 class _FitWrapper:

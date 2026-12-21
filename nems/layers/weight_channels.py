@@ -180,12 +180,71 @@ class WeightChannels(Layer):
                 if norm_coefficients:
                     n = tf.math.reduce_mean(self.coefficients**2)**0.5
                     c = tf.math.divide_no_nan(self.coefficients, n)
-                    out = tf.tensordot(inputs, c, axes=[[2], [0]])
+                    # Contract over the feature axis regardless of whether
+                    # inputs are (T, F) or (B, T, F).
+                    out = tf.tensordot(inputs, c, axes=[[-1], [0]])
                 else:
-                    out = tf.tensordot(inputs, self.coefficients, axes=[[2], [0]])
+                    out = tf.tensordot(inputs, self.coefficients, axes=[[-1], [0]])
                 return out
         
         return WeightChannelsTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping WeightChannels.
+        
+        Parameters
+        ----------
+        device : str; default='cpu'
+            PyTorch device ('cpu', 'cuda', etc.)
+        dtype : torch.dtype or None; default=torch.float32
+            PyTorch data type.
+            
+        Returns
+        -------
+        torch.nn.Module
+            A PyTorch module that implements the WeightChannels operation.
+        """
+        import torch
+        
+        if dtype is None:
+            dtype = torch.float32
+        
+        norm_coefficients = self.norm_coefficients
+        coefficients_np = np.asarray(self.coefficients, dtype=np.float32)
+        is_frozen = self.parameters['coefficients'].is_frozen
+        
+        class WeightChannelsTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.coefficients = torch.nn.Parameter(
+                    torch.tensor(coefficients_np, dtype=dtype, device=device),
+                    requires_grad=not is_frozen
+                )
+                self.norm_coefficients = norm_coefficients
+            
+            def forward(self, x):
+                # Input: (time, channels) or (batch, time, channels)
+                # Coefficients: (in_channels, out_channels)
+                # Output: (time, out_channels) or (batch, time, out_channels)
+                
+                if self.norm_coefficients:
+                    n = torch.mean(self.coefficients ** 2) ** 0.5
+                    c = self.coefficients / (n + 1e-10)
+                else:
+                    c = self.coefficients
+                
+                # Handle both 2D and 3D inputs
+                if x.ndim == 2:
+                    # (time, channels) -> use matmul
+                    # (time, channels) @ (channels, out_channels) = (time, out_channels)
+                    return torch.matmul(x, c)
+                elif x.ndim == 3:
+                    # (batch, time, channels) -> use tensordot over last dimension
+                    return torch.tensordot(x, c, dims=([2], [0]))
+                else:
+                    raise ValueError(f"Expected 2D or 3D input, got {x.ndim}D")
+        
+        return WeightChannelsTorch()
 
     @property
     def plot_kwargs(self):
@@ -296,6 +355,36 @@ class WeightChannelsMulti(WeightChannels):
 
         return WeightChannelsMultiTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of WeightChannelsMulti."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        coefficients_np = np.asarray(self.coefficients, dtype=np.float32)
+        is_frozen = self.parameters['coefficients'].is_frozen
+
+        class WeightChannelsMultiTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.coefficients = torch.nn.Parameter(
+                    torch.tensor(coefficients_np, dtype=dtype, device=device),
+                    requires_grad=not is_frozen,
+                )
+
+            def forward(self, inputs):
+                x = inputs
+                if x.shape[-1] > self.coefficients.shape[0]:
+                    x = torch.movedim(
+                        torch.reshape(x, (x.shape[0], -1, self.coefficients.shape[0])),
+                        -2,
+                        -1,
+                    )
+                return torch.einsum('...ct,cot->...ot', x, self.coefficients)
+
+        return WeightChannelsMultiTorch()
+
 
 class WeightChannelsGaussian(WeightChannels):
     """As WeightChannels, but sample coefficients from gaussian functions."""
@@ -392,7 +481,9 @@ class WeightChannelsGaussian(WeightChannels):
                 temp = tf.math.exp(-0.5 * tf.math.square(temp))
                 norm = tf.math.reduce_sum(temp, axis=0, keepdims=True)
                 kernel = temp / norm
-                return tf.tensordot(inputs, kernel, axes=[[2], [0]])
+                # Contract over the feature axis regardless of whether
+                # inputs are (T, F) or (B, T, F).
+                return tf.tensordot(inputs, kernel, axes=[[-1], [0]])
 
             def weights_to_values(self):
                 values = self.parameter_values
@@ -402,6 +493,51 @@ class WeightChannelsGaussian(WeightChannels):
 
         return WeightChannelsGaussianTF(self, new_values=new_values,
                                         new_bounds=new_bounds, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of WeightChannelsGaussian."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        mean_np = np.asarray(self.parameters['mean'].values, dtype=np.float32)
+        sd_np = np.asarray(self.parameters['sd'].values, dtype=np.float32)
+        mean_frozen = self.parameters['mean'].is_frozen
+        sd_frozen = self.parameters['sd'].is_frozen
+
+        class WeightChannelsGaussianTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mean = torch.nn.Parameter(
+                    torch.tensor(mean_np, dtype=dtype, device=device),
+                    requires_grad=not mean_frozen,
+                )
+                self.sd = torch.nn.Parameter(
+                    torch.tensor(sd_np, dtype=dtype, device=device),
+                    requires_grad=not sd_frozen,
+                )
+
+            def _coefficients(self, n_input_channels):
+                grid = (
+                    torch.arange(
+                        n_input_channels, dtype=self.mean.dtype, device=self.mean.device
+                    )
+                    / n_input_channels
+                )
+                mean = self.mean.unsqueeze(-1)
+                sd = self.sd.unsqueeze(-1)
+                coeff = torch.exp(-0.5 * ((grid - mean) / sd) ** 2)
+                coeff = torch.movedim(coeff, -1, 0)
+                norm = torch.sum(coeff, dim=0, keepdim=True)
+                norm = torch.where(norm == 0, torch.ones_like(norm), norm)
+                return coeff / norm
+
+            def forward(self, inputs):
+                kernel = self._coefficients(inputs.shape[-1])
+                return torch.tensordot(inputs, kernel, dims=([inputs.ndim - 1], [0]))
+
+        return WeightChannelsGaussianTorch()
 
     
 class WeightChannelsMultiGaussian(WeightChannels):
@@ -539,6 +675,51 @@ class WeightChannelsMultiGaussian(WeightChannels):
                 return out
 
         return WeightChannelsMultiTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of WeightChannelsMultiGaussian."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        mean_np = np.asarray(self.parameters['mean'].values, dtype=np.float32)
+        sd_np = np.asarray(self.parameters['sd'].values, dtype=np.float32)
+        mean_frozen = self.parameters['mean'].is_frozen
+        sd_frozen = self.parameters['sd'].is_frozen
+
+        class WeightChannelsMultiGaussianTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mean = torch.nn.Parameter(
+                    torch.tensor(mean_np, dtype=dtype, device=device),
+                    requires_grad=not mean_frozen,
+                )
+                self.sd = torch.nn.Parameter(
+                    torch.tensor(sd_np, dtype=dtype, device=device),
+                    requires_grad=not sd_frozen,
+                )
+
+            def _coefficients(self, n_input_channels):
+                grid = (
+                    torch.arange(
+                        n_input_channels, dtype=self.mean.dtype, device=self.mean.device
+                    )
+                    / n_input_channels
+                )
+                mean = self.mean.unsqueeze(-1)
+                sd = self.sd.unsqueeze(-1)
+                coeff = torch.exp(-0.5 * ((grid - mean) / sd) ** 2)
+                coeff = torch.movedim(coeff, -1, 0)
+                norm = torch.sum(coeff, dim=-1, keepdim=True)
+                norm = torch.where(norm == 0, torch.ones_like(norm), norm)
+                return coeff / norm
+
+            def forward(self, inputs):
+                coefficients = self._coefficients(inputs.shape[-2])
+                return torch.einsum('...ct,cot->...ot', inputs, coefficients)
+
+        return WeightChannelsMultiGaussianTorch()
 
 
 class WeightGaussianExpand(Layer):
@@ -694,6 +875,59 @@ class WeightGaussianExpand(Layer):
 
         return WeightGaussianExpandTF(self, new_values=new_values,
                                         new_bounds=new_bounds, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of WeightGaussianExpand."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        mean_np = np.asarray(self.parameters['mean'].values, dtype=np.float32)
+        sd_np = np.asarray(self.parameters['sd'].values, dtype=np.float32)
+        amp_np = np.asarray(self.parameters['amp'].values, dtype=np.float32)
+        mean_frozen = self.parameters['mean'].is_frozen
+        sd_frozen = self.parameters['sd'].is_frozen
+        amp_frozen = self.parameters['amp'].is_frozen
+        output_channels = int(self.shape[1])
+
+        class WeightGaussianExpandTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.mean = torch.nn.Parameter(
+                    torch.tensor(mean_np, dtype=dtype, device=device),
+                    requires_grad=not mean_frozen,
+                )
+                self.sd = torch.nn.Parameter(
+                    torch.tensor(sd_np, dtype=dtype, device=device),
+                    requires_grad=not sd_frozen,
+                )
+                self.amp = torch.nn.Parameter(
+                    torch.tensor(amp_np, dtype=dtype, device=device),
+                    requires_grad=not amp_frozen,
+                )
+
+            def _coefficients(self):
+                grid = torch.arange(
+                    output_channels, dtype=self.mean.dtype, device=self.mean.device
+                ) / output_channels
+                mean = self.mean.unsqueeze(-1)
+                sd = self.sd.unsqueeze(-1)
+                amp = self.amp.unsqueeze(-1)
+                temp = torch.exp(-0.5 * torch.square((grid - mean) / sd))
+                norm = torch.sum(temp, dim=-1, keepdim=True)
+                norm = torch.where(norm == 0, torch.ones_like(norm), norm)
+                kernel = amp * temp / norm
+                return torch.movedim(kernel, -1, 1)
+
+            def forward(self, inputs):
+                coefficients = self._coefficients()
+                coeff_shape = list(coefficients.shape)
+                flattened = torch.reshape(coefficients, (coefficients.shape[0], -1))
+                output = torch.matmul(inputs, flattened)
+                return torch.reshape(output, list(inputs.shape[:-1]) + coeff_shape[1:])
+
+        return WeightGaussianExpandTorch()
 
     def from_keyword(keyword):
         # TODO

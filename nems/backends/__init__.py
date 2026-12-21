@@ -1,6 +1,6 @@
 """Computational frameworks for fitting Models.
 
-To include: SciPy (default), TensorFlow, ... (others)
+To include: PyTorch (default for ``Model.fit``), SciPy, TensorFlow, ... (others)
 
 NOTE: There are no public API imports here so that backend dependencies are
       only imported if used. For example, users don't need to install TensorFlow
@@ -19,6 +19,9 @@ def get_backend(name):
     elif (name == 'tf') or (name == 'tensorflow'):
         from .tf import TensorFlowBackend
         backend = TensorFlowBackend
+    elif name == 'torch':
+        from .torch import TorchBackend
+        backend = TorchBackend
     else:
         raise NotImplementedError(f"Unrecognized backend: {name}.")
 

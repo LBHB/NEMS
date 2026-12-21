@@ -542,6 +542,19 @@ class Layer:
         """Alias for `as_tensorflow_layer`. This should not be overwritten."""
         return self.as_tensorflow_layer()
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build a torch layer for this NEMS layer.
+
+        Notes
+        -----
+        Subclasses are encouraged to override this with a native differentiable
+        implementation. The default uses a numpy-evaluate fallback wrapper that
+        supports torch predict/evaluate paths but not gradient-based fitting.
+        """
+        from nems.backends.torch.layer_tools import NumpyEvaluateTorchLayer
+
+        return NumpyEvaluateTorchLayer(self, device=device, dtype=dtype)
+
     def get_parameter_values(self, *parameter_keys, as_dict=False):
         """Get all parameter values, formatted as a list or dict of arrays.
 

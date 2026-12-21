@@ -1,7 +1,8 @@
 import pytest
 import numpy as np
+import importlib
 
-from nems.layers.filter import FiniteImpulseResponse, PoleZeroFIR
+from nems.layers.filter import FiniteImpulseResponse, PoleZeroFIR, STRF
 
 
 def test_constructor():
@@ -66,3 +67,17 @@ class TestEvaluate:
         )
         out2 = fir_with_outputs.evaluate(spectrogram_with_outputs)
         assert out2.shape == (time, spectral)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_strf_torch_matches_numpy(spectrogram):
+    import torch
+
+    x = spectrogram.astype(np.float32)
+    layer = STRF(shape=(x.shape[-1], 2, 7, 3), activation='relu', skip_alpha=0.1)
+    torch_layer = layer.as_torch_layer(device='cpu', dtype=torch.float32)
+
+    expected = layer.evaluate(x)
+    actual = torch_layer(torch.tensor(x, dtype=torch.float32)).detach().cpu().numpy()
+
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)

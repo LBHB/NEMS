@@ -94,6 +94,46 @@ class StaticNonlinearity(Layer):
 
         return StaticNonlinearityTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of StaticNonlinearity."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        has_shift = 'shift' in self.parameters.keys()
+        if has_shift:
+            shift_values = np.asarray(self.parameters['shift'].values, dtype=np.float32)
+            shift_frozen = self.parameters['shift'].is_frozen
+        else:
+            shift_values = np.zeros((1,), dtype=np.float32)
+            shift_frozen = True
+
+        normalize_output = bool(self.normalize_output)
+
+        class StaticNonlinearityTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                if has_shift:
+                    self.shift = torch.nn.Parameter(
+                        torch.tensor(shift_values, dtype=dtype, device=device),
+                        requires_grad=not shift_frozen,
+                    )
+                else:
+                    self.register_buffer(
+                        'shift', torch.tensor(shift_values, dtype=dtype, device=device)
+                    )
+
+            def forward(self, inputs):
+                out = inputs + self.shift
+                if normalize_output:
+                    s = torch.std(out, dim=-1, keepdim=True, unbiased=False)
+                    s = torch.where(s == 0, torch.ones_like(s), s)
+                    out = out / s
+                return out
+
+        return StaticNonlinearityTorch()
+
 
 class LevelShift(StaticNonlinearity):
     """Applies a scalar shift to each input channels.
@@ -296,6 +336,54 @@ class DoubleExponential(StaticNonlinearity):
 
             return DoubleExponentialTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of DoubleExponential."""
+        import torch
+
+        if self._skip_nonlinearity:
+            return super().as_torch_layer(device=device, dtype=dtype)
+
+        if dtype is None:
+            dtype = torch.float32
+
+        base_val = np.asarray(self.parameters['base'].values, dtype=np.float32)
+        amplitude_val = np.asarray(self.parameters['amplitude'].values, dtype=np.float32)
+        shift_val = np.asarray(self.parameters['shift'].values, dtype=np.float32)
+        kappa_val = np.asarray(self.parameters['kappa'].values, dtype=np.float32)
+
+        base_frozen = self.parameters['base'].is_frozen
+        amplitude_frozen = self.parameters['amplitude'].is_frozen
+        shift_frozen = self.parameters['shift'].is_frozen
+        kappa_frozen = self.parameters['kappa'].is_frozen
+
+        class DoubleExponentialTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.base = torch.nn.Parameter(
+                    torch.tensor(base_val, dtype=dtype, device=device),
+                    requires_grad=not base_frozen,
+                )
+                self.amplitude = torch.nn.Parameter(
+                    torch.tensor(amplitude_val, dtype=dtype, device=device),
+                    requires_grad=not amplitude_frozen,
+                )
+                self.shift = torch.nn.Parameter(
+                    torch.tensor(shift_val, dtype=dtype, device=device),
+                    requires_grad=not shift_frozen,
+                )
+                self.kappa = torch.nn.Parameter(
+                    torch.tensor(kappa_val, dtype=dtype, device=device),
+                    requires_grad=not kappa_frozen,
+                )
+
+            def forward(self, inputs):
+                exp_term = torch.exp(
+                    -torch.exp(-torch.exp(self.kappa) * (inputs + self.shift))
+                )
+                return self.base + self.amplitude * exp_term
+
+        return DoubleExponentialTorch()
+
 
 class LogCompress(StaticNonlinearity):
     """
@@ -380,6 +468,36 @@ class LogCompress(StaticNonlinearity):
                     return tf.math.log((inputs + eb) / eb)
 
             return LogCompressTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of LogCompress."""
+        import torch
+
+        if self._skip_nonlinearity:
+            return super().as_torch_layer(device=device, dtype=dtype)
+
+        if dtype is None:
+            dtype = torch.float32
+
+        shift_val = np.asarray(self.parameters['shift'].values, dtype=np.float32)
+        shift_frozen = self.parameters['shift'].is_frozen
+
+        class LogCompressTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shift = torch.nn.Parameter(
+                    torch.tensor(shift_val, dtype=dtype, device=device),
+                    requires_grad=not shift_frozen,
+                )
+
+            def forward(self, inputs):
+                base = torch.pow(
+                    torch.tensor(10.0, dtype=inputs.dtype, device=inputs.device),
+                    torch.clamp(self.shift, -2.0, 2.0),
+                )
+                return torch.log((inputs + base) / base)
+
+        return LogCompressTorch()
 
 
 
@@ -516,6 +634,52 @@ class Sigmoid(StaticNonlinearity):
 
         return SigmoidTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of Sigmoid."""
+        import torch
+
+        if self._skip_nonlinearity:
+            return super().as_torch_layer(device=device, dtype=dtype)
+
+        if dtype is None:
+            dtype = torch.float32
+
+        shift_val = np.asarray(self.parameters['shift'].values, dtype=np.float32)
+        offset_val = np.asarray(self.parameters['offset'].values, dtype=np.float32)
+        gain_val = np.asarray(self.parameters['gain'].values, dtype=np.float32)
+
+        shift_frozen = self.parameters['shift'].is_frozen
+        offset_frozen = self.parameters['offset'].is_frozen
+        gain_frozen = self.parameters['gain'].is_frozen
+
+        no_shift = bool(self.no_shift)
+        no_offset = bool(self.no_offset)
+        no_gain = bool(self.no_gain)
+
+        class SigmoidTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shift = torch.nn.Parameter(
+                    torch.tensor(shift_val, dtype=dtype, device=device),
+                    requires_grad=(not shift_frozen) and (not no_shift),
+                )
+                self.offset = torch.nn.Parameter(
+                    torch.tensor(offset_val, dtype=dtype, device=device),
+                    requires_grad=(not offset_frozen) and (not no_offset),
+                )
+                self.gain = torch.nn.Parameter(
+                    torch.tensor(gain_val, dtype=dtype, device=device),
+                    requires_grad=(not gain_frozen) and (not no_gain),
+                )
+
+            def forward(self, inputs):
+                if no_shift and no_offset and no_gain:
+                    return 1.0 / (1.0 + torch.exp(-inputs))
+                rectified = 1.0 / (1.0 + torch.exp(-inputs - self.shift))
+                return self.offset + self.gain * rectified
+
+        return SigmoidTorch()
+
 
 class RectifiedLinear(StaticNonlinearity):
     """TODO: doc here? maybe just copy .evaluate?"""
@@ -648,13 +812,79 @@ class RectifiedLinear(StaticNonlinearity):
             class RectifiedLinearTF(NemsKerasLayer):
                 def call(self, inputs):
                     return tf.nn.relu(inputs)
+                def compute_output_shape(self, input_shape):
+                    return input_shape
         else:
             class RectifiedLinearTF(NemsKerasLayer):
                 def call(self, inputs):
                     rectified  = tf.nn.relu(inputs + self.shift)
                     return self.offset + self.gain * rectified
+                def compute_output_shape(self, input_shape):
+                    return input_shape
 
         return RectifiedLinearTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping RectifiedLinear.
+        
+        Parameters
+        ----------
+        device : str; default='cpu'
+            PyTorch device ('cpu', 'cuda', etc.)
+        dtype : torch.dtype or None; default=torch.float32
+            PyTorch data type.
+            
+        Returns
+        -------
+        torch.nn.Module
+            A PyTorch module that implements the RectifiedLinear operation.
+        """
+        import torch
+        
+        if dtype is None:
+            dtype = torch.float32
+        
+        shift_val = np.asarray(self.parameters['shift'].values, dtype=np.float32) if not self.no_shift else None
+        offset_val = np.asarray(self.parameters['offset'].values, dtype=np.float32) if not self.no_offset else None
+        gain_val = np.asarray(self.parameters['gain'].values, dtype=np.float32) if not self.no_gain else None
+        
+        shift_frozen = self.parameters['shift'].is_frozen if not self.no_shift else True
+        offset_frozen = self.parameters['offset'].is_frozen if not self.no_offset else True
+        gain_frozen = self.parameters['gain'].is_frozen if not self.no_gain else True
+        
+        class RectifiedLinearTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                if shift_val is not None:
+                    self.shift = torch.nn.Parameter(
+                        torch.tensor(shift_val, dtype=dtype, device=device),
+                        requires_grad=not shift_frozen
+                    )
+                else:
+                    self.register_buffer('shift', torch.zeros(1, dtype=dtype, device=device))
+                
+                if offset_val is not None:
+                    self.offset = torch.nn.Parameter(
+                        torch.tensor(offset_val, dtype=dtype, device=device),
+                        requires_grad=not offset_frozen
+                    )
+                else:
+                    self.register_buffer('offset', torch.zeros(1, dtype=dtype, device=device))
+                
+                if gain_val is not None:
+                    self.gain = torch.nn.Parameter(
+                        torch.tensor(gain_val, dtype=dtype, device=device),
+                        requires_grad=not gain_frozen
+                    )
+                else:
+                    self.register_buffer('gain', torch.ones(1, dtype=dtype, device=device))
+            
+            def forward(self, x):
+                # ReLU(x + shift) * gain + offset
+                rectified = torch.relu(x + self.shift)
+                return self.offset + self.gain * rectified
+        
+        return RectifiedLinearTorch()
 
 # Optional alias
 class ReLU(RectifiedLinear):
@@ -763,6 +993,41 @@ class Hinge(StaticNonlinearity):
                     return tf.maximum(0.0, inputs+self.shift) + self.alpha/10 * tf.minimum(0.0, inputs+self.shift)
 
         return PReLUTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of Hinge (PReLU-like)."""
+        import torch
+
+        if self._skip_nonlinearity:
+            return super().as_torch_layer(device=device, dtype=dtype)
+
+        if dtype is None:
+            dtype = torch.float32
+
+        shift_val = np.asarray(self.parameters['shift'].values, dtype=np.float32)
+        alpha_val = np.asarray(self.parameters['alpha'].values, dtype=np.float32)
+        shift_frozen = self.parameters['shift'].is_frozen
+        alpha_frozen = self.parameters['alpha'].is_frozen
+
+        class HingeTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shift = torch.nn.Parameter(
+                    torch.tensor(shift_val, dtype=dtype, device=device),
+                    requires_grad=not shift_frozen,
+                )
+                self.alpha = torch.nn.Parameter(
+                    torch.tensor(alpha_val, dtype=dtype, device=device),
+                    requires_grad=not alpha_frozen,
+                )
+
+            def forward(self, inputs):
+                shifted = inputs + self.shift
+                return torch.maximum(shifted, torch.zeros_like(shifted)) + (
+                    self.alpha / 10.0
+                ) * torch.minimum(shifted, torch.zeros_like(shifted))
+
+        return HingeTorch()
 
 # Optional alias
 class PReLU(Hinge):

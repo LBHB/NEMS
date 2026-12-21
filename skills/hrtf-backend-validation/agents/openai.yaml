@@ -1,0 +1,4 @@
+interface:
+  display_name: "HRTF Backend Validation"
+  short_description: "Synthetic + real-data HRTF backend parity/fidelity checks."
+  default_prompt: "Run HRTF backend validation and summarize TF/Torch parity, convergence, and HRTF plot artifacts."

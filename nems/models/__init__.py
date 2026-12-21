@@ -8,3 +8,4 @@ from .reconstruction import LN_reconstruction, CNN_reconstruction
 
 from .base import Model, Model_List
 from .Multitask import MultiTaskModel
+from .input_adapter import InputAdapter

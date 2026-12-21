@@ -4,9 +4,17 @@ import pytest
 import numpy as np
 
 from nems import Model
+import nems.models.base as model_base
+from nems.backends.base import FitResults
 from nems.models.dataset import DataSet
-from nems.layers import WeightChannels, FiniteImpulseResponse, DoubleExponential
-from nems.layers.base import Layer
+from nems.models.runtime_data import RuntimeData
+from nems.layers import (
+    WeightChannels,
+    FiniteImpulseResponse,
+    DoubleExponential,
+    ShortTermPlasticity,
+)
+from nems.layers.base import Layer, Phi
 
 
 def test_constructor():
@@ -117,6 +125,49 @@ class TestEvaluate:
         # preserved in the output.
         assert out1[DataSet.default_input].shape == (1, time, spectral)
 
+    def test_evaluate_unbatched_with_batch_size_none(self, spectrogram):
+        spectral = spectrogram.shape[-1]
+        model = Model.from_keywords(f'wc.{spectral}x1-fir.15x1-dexp.1')
+
+        out = model.evaluate(spectrogram, batch_size=None)
+
+        assert out[DataSet.default_input].shape[0] == 1
+        assert out[DataSet.default_output].shape[0] == 1
+
+    def test_evaluate_as_dataset_uses_legacy_dataset(self, spectrogram):
+        model = Model.from_keywords('wc.18x1')
+        out = model.evaluate(spectrogram, as_dataset=True)
+        assert isinstance(out, DataSet)
+
+    def test_generate_layer_data_uses_runtime_data_for_arrays(self, spectrogram):
+        model = Model.from_keywords('wc.18x1')
+        layer_data = next(model.generate_layer_data(spectrogram))
+        assert isinstance(layer_data['data'], RuntimeData)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('tensorflow') is None, reason="TensorFlow not installed")
+def test_generate_layer_data_rejects_tf_dataset(spectrogram):
+    import tensorflow as tf
+
+    x = spectrogram[np.newaxis, ...].astype(np.float32)
+    dataset = tf.data.Dataset.from_tensor_slices({'input': x}).batch(1)
+    model = Model.from_keywords('wc.18x1')
+
+    with pytest.raises(NotImplementedError, match='generate_layer_data does not support'):
+        _ = list(model.generate_layer_data(dataset))
+
+
+@pytest.mark.skipif(importlib.util.find_spec('tensorflow') is None, reason="TensorFlow not installed")
+def test_generate_batch_data_rejects_tf_dataset(spectrogram):
+    import tensorflow as tf
+
+    x = spectrogram[np.newaxis, ...].astype(np.float32)
+    dataset = tf.data.Dataset.from_tensor_slices({'input': x}).batch(1)
+    model = Model.from_keywords('wc.18x1')
+
+    with pytest.raises(NotImplementedError, match='generate_batch_data does not support'):
+        _ = list(model.generate_batch_data(dataset, batch_size=None))
+
 
 # Just for basic syntax. Detailed fit tests should go with backends if testing
 # different implementations, layers if testing fit behavior for specific layers.
@@ -152,6 +203,343 @@ def test_fit(spectrogram, response, spectrogram_with_samples,
         # tf_prediction = tf_model.backend.predict(spectrogram)
         # assert np.allclose(nems_prediction, tf_model, atol=1e-6)
         # assert tf_prediction.shape == scipy_prediction.shape
+
+
+def test_fit_passes_prepared_payload_to_backend(monkeypatch, spectrogram, response):
+    captured = {}
+
+    class DummyBackend:
+        @classmethod
+        def is_available(cls):
+            return True, ""
+
+        def __init__(
+            self,
+            nems_model,
+            data,
+            verbose=1,
+            eval_kwargs=None,
+            prepared_input=None,
+            backend_payload=None,
+            **backend_options
+        ):
+            del data, verbose, eval_kwargs, backend_options
+            captured['init_prepared'] = prepared_input
+            captured['init_backend_payload'] = backend_payload
+            self.nems_model = nems_model
+
+        def _fit(
+            self,
+            data,
+            eval_kwargs=None,
+            prepared_input=None,
+            backend_payload=None,
+            **kwargs
+        ):
+            del data, eval_kwargs, kwargs
+            captured['fit_prepared'] = prepared_input
+            captured['fit_backend_payload'] = backend_payload
+            parameters = self.nems_model.get_parameter_vector()
+            return FitResults(
+                parameters,
+                parameters,
+                0.0,
+                0.0,
+                backend_name='Dummy'
+            )
+
+        def predict(self, input, **eval_kwargs):
+            del input, eval_kwargs
+            return np.zeros_like(response)
+
+    monkeypatch.setattr(model_base, 'get_backend', lambda name: DummyBackend)
+
+    model = Model.from_keywords('wc.18x1')
+    _ = model.fit(spectrogram, response, backend='dummy', verbose=0)
+
+    init_prepared = captured['init_prepared']
+    fit_prepared = captured['fit_prepared']
+    init_payload = captured['init_backend_payload']
+    fit_payload = captured['fit_backend_payload']
+
+    assert init_prepared.mode == 'fit'
+    assert fit_prepared.mode == 'fit'
+    assert init_payload['mode'] == 'fit'
+    assert fit_payload['mode'] == 'fit'
+    assert init_payload['data_format'] == 'array'
+    assert fit_payload['data_format'] == 'array'
+    assert isinstance(init_payload['inputs'], dict)
+    assert isinstance(fit_payload['targets'], dict)
+    assert init_payload['inputs'][DataSet.default_input].shape == spectrogram.shape
+    assert fit_payload['targets'][DataSet.default_target].shape == response.shape
+
+
+def test_fit_accepts_dataset_input(spectrogram, response):
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-dexp.1')
+    data = DataSet(spectrogram, target=response)
+    scipy_model = model.fit(
+        data, target=None, backend='scipy',
+        fitter_options={'options': {'ftol': 1e2, 'maxiter': 2}}
+    )
+    prediction = scipy_model.predict(spectrogram)
+    if isinstance(prediction, dict):
+        prediction = prediction[DataSet.default_output]
+    assert prediction.shape == response.shape
+
+
+def test_predict_prefers_backend_output(spectrogram):
+    model = Model.from_keywords('wc.18x1')
+    expected_shape = (spectrogram.shape[0], 1)
+
+    class DummyBackend:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, input, **kwargs):
+            del input, kwargs
+            self.calls += 1
+            return np.full(expected_shape, 7.0)
+
+    backend = DummyBackend()
+    model.backend = backend
+
+    prediction = model.predict(spectrogram)
+    assert backend.calls == 1
+    assert prediction.shape == expected_shape
+    assert np.all(prediction == 7.0)
+
+
+def test_predict_backend_receives_adapter_batched_input_and_user_gets_unbatched(spectrogram):
+    model = Model.from_keywords('wc.18x1')
+    expected = np.full((1, spectrogram.shape[0], 1), 5.0)
+    captured = {}
+
+    class DummyBackend:
+        def predict(self, input, **kwargs):
+            captured['input_type'] = type(input)
+            captured['kwargs'] = dict(kwargs)
+            captured['input_shape'] = input.shape
+            return expected
+
+    model.backend = DummyBackend()
+    prediction = model.predict(spectrogram)
+
+    assert captured['input_shape'] == (1, *spectrogram.shape)
+    assert captured['kwargs'].get('_adapter_prebatched') is True
+    assert prediction.shape == (spectrogram.shape[0], 1)
+    assert np.all(prediction == 5.0)
+
+
+def test_predict_falls_back_to_evaluate_on_backend_error(spectrogram):
+    model = Model.from_keywords('wc.18x1')
+    expected = model.evaluate(spectrogram, return_full_data=False)
+
+    class BrokenBackend:
+        def predict(self, input, **kwargs):
+            del input, kwargs
+            raise RuntimeError('backend predict failure')
+
+    model.backend = BrokenBackend()
+    prediction = model.predict(spectrogram)
+
+    assert np.allclose(prediction, expected)
+
+
+def test_predict_skips_scipy_backend_alias(spectrogram):
+    model = Model.from_keywords('wc.18x1')
+    expected = model.evaluate(spectrogram, return_full_data=False)
+
+    class SciPyBackend:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, input, **kwargs):
+            del input, kwargs
+            self.calls += 1
+            return np.full_like(expected, fill_value=11.0)
+
+    backend = SciPyBackend()
+    model.backend = backend
+    prediction = model.predict(spectrogram)
+
+    assert backend.calls == 0
+    assert np.allclose(prediction, expected)
+
+
+def test_predict_return_raw_uses_backend_dict(spectrogram):
+    model = Model.from_keywords('wc.18x1')
+    expected = {
+        'wc1': np.full((spectrogram.shape[0], 1), 2.0),
+        DataSet.default_output: np.full((spectrogram.shape[0], 1), 3.0),
+    }
+
+    class DummyBackend:
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, input, raw_output=False, **kwargs):
+            del input, kwargs
+            self.calls += 1
+            assert raw_output is True
+            return expected
+
+    backend = DummyBackend()
+    model.backend = backend
+    prediction = model.predict(spectrogram, return_raw=True)
+
+    assert backend.calls == 1
+    assert isinstance(prediction, dict)
+    assert set(expected.keys()) <= set(prediction.keys())
+    assert np.allclose(prediction[DataSet.default_output], expected[DataSet.default_output])
+
+
+def test_predict_return_raw_without_backend_returns_output_dict(spectrogram):
+    model = Model.from_keywords('wc.18x1')
+    prediction = model.predict(spectrogram, return_raw=True, backend_first=False)
+
+    assert isinstance(prediction, dict)
+    assert DataSet.default_output in prediction
+    assert prediction[DataSet.default_output].shape == (spectrogram.shape[0], 1)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('tensorflow') is None, reason="TensorFlow not installed")
+def test_fit_rejects_tf_dataset_for_non_tf_backend(spectrogram, response):
+    import tensorflow as tf
+
+    x = spectrogram[np.newaxis, ...].astype(np.float32)
+    y = response[np.newaxis, ...].astype(np.float32)
+    dataset = tf.data.Dataset.from_tensor_slices(({"input": x}, y)).batch(1)
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-dexp.1')
+
+    with pytest.raises(ValueError, match="tf.data.Dataset input is only supported with backend='tf'"):
+        model.fit(
+            dataset, target=None, backend='scipy',
+            fitter_options={'options': {'ftol': 1e2, 'maxiter': 2}}
+        )
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_torch_backend_smoke(spectrogram, response):
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-relu.1')
+    torch_model = model.fit(
+        spectrogram, response, backend='torch',
+        fitter_options={'epochs': 3, 'learning_rate': 1e-2}
+    )
+    assert torch_model.results.backend == 'PyTorch'
+    prediction = torch_model.predict(spectrogram)
+    if isinstance(prediction, dict):
+        prediction = prediction[DataSet.default_output]
+    assert prediction.shape == response.shape
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_default_backend_is_torch(spectrogram, response):
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-relu.1')
+    fitted = model.fit(
+        spectrogram,
+        response,
+        fitter_options={'epochs': 2, 'learning_rate': 1e-2}
+    )
+    assert fitted.results.backend == 'PyTorch'
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_torch_backend_unbatched_with_batch_size_none(spectrogram, response):
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-relu.1')
+    torch_model = model.fit(
+        spectrogram,
+        response,
+        backend='torch',
+        batch_size=None,
+        fitter_options={'epochs': 2, 'learning_rate': 1e-2}
+    )
+    prediction = torch_model.predict(spectrogram)
+    if isinstance(prediction, dict):
+        prediction = prediction[DataSet.default_output]
+    assert prediction.shape == response.shape
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_torch_backend_syncs_parameters_to_nems(spectrogram, response):
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-relu.1')
+    torch_model = model.fit(
+        spectrogram, response, backend='torch',
+        fitter_options={'epochs': 10, 'learning_rate': 1e-2}
+    )
+
+    assert torch_model.results.n_parameters_changed > 0
+
+    prediction = torch_model.predict(spectrogram)
+    if isinstance(prediction, dict):
+        prediction = prediction[DataSet.default_output]
+
+    backend = torch_model.backend
+    torch = backend.model['torch']
+    x_torch = torch.tensor(
+        spectrogram[np.newaxis, ...],
+        dtype=backend.model['dtype'],
+        device=backend.model['device'],
+    )
+    with torch.no_grad():
+        backend_prediction = backend._forward(x_torch).detach().cpu().numpy()[0]
+
+    assert np.allclose(prediction, backend_prediction, atol=1e-6)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_torch_backend_predict_return_raw(spectrogram, response):
+    model = Model.from_keywords(f'wc.18x2-fir.15x2-relu.1')
+    torch_model = model.fit(
+        spectrogram, response, backend='torch',
+        fitter_options={'epochs': 2, 'learning_rate': 1e-2}
+    )
+    prediction = torch_model.predict(spectrogram, return_raw=True)
+
+    assert isinstance(prediction, dict)
+    assert DataSet.default_output in prediction
+    assert prediction[DataSet.default_output].shape == response.shape
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_torch_backend_stategain_smoke(spectrogram, response, state):
+    model = Model.from_keywords('wc.18x1-stategain.2x1')
+    torch_model = model.fit(
+        spectrogram,
+        response,
+        state=state,
+        backend='torch',
+        fitter_options={'epochs': 2, 'learning_rate': 1e-2},
+    )
+
+    prediction = torch_model.predict(
+        spectrogram,
+        state=state,
+        backend_first=False,
+    )
+    if isinstance(prediction, dict):
+        prediction = prediction[DataSet.default_output]
+    assert prediction.shape == response.shape
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_fit_torch_rejects_numpy_fallback_layers(spectrogram, response, state):
+    del response, state
+
+    class PassThroughNoTorch(Layer):
+        def initial_parameters(self):
+            return Phi()
+
+        def evaluate(self, input):
+            return input
+
+    model = Model(layers=[PassThroughNoTorch()])
+    with pytest.raises(NotImplementedError, match='numpy-fallback layers'):
+        model.fit(
+            spectrogram,
+            spectrogram,
+            backend='torch',
+            fitter_options={'epochs': 1, 'learning_rate': 1e-2},
+        )
 
 
 def test_freeze_layers(spectrogram):
@@ -199,7 +587,8 @@ def test_frozen_bounds():
     # Relu.1 has 3 frozen (permanent) parameters by default
     model = Model.from_keywords(f'wc.18x4-fir.15x4-relu.1')
     p_info = model.parameter_info
-    assert p_info['relu']['frozen'] == 3
+    relu_key = [k for k in p_info.keys() if k.startswith('relu')][0]
+    assert p_info[relu_key]['frozen'] == 3
     assert len(model.get_parameter_vector(as_list=True)) == \
         model.parameter_count - 3
     assert len(model.get_bounds_vector()) == \
@@ -236,4 +625,3 @@ def test_insert_layer_valueerror():
         layers = [FiniteImpulseResponse(shape=(5,2))]
         model = Model(layers=[WeightChannels(shape=(10,2))])
         model.insert_layers(2, layers)
-

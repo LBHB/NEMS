@@ -1,5 +1,6 @@
 import pytest
 import numpy as np
+import importlib
 
 from nems import Model
 from nems.layers.stp import ShortTermPlasticity
@@ -54,3 +55,36 @@ class TestEvaluate:
         assert output.min() <= input.min()
         # All-zero input should be unchanged
         assert np.allclose(input[:, 2], output[:, 2])
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_stp_torch_matches_numpy(spectrogram):
+    import torch
+
+    x = spectrogram.astype(np.float32)
+    x[x < 0] = 0
+
+    layer = ShortTermPlasticity(shape=(x.shape[-1],), quick_eval=True, chunksize=5)
+    torch_layer = layer.as_torch_layer(device='cpu', dtype=torch.float32)
+
+    expected = layer.evaluate(x)
+    actual = torch_layer(torch.tensor(x, dtype=torch.float32)).detach().cpu().numpy()
+
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_stp_torch_matches_numpy_with_sample_axis(spectrogram):
+    import torch
+
+    x = spectrogram.astype(np.float32)
+    x[x < 0] = 0
+    xb = np.stack([x, x * 0.75], axis=0)
+
+    layer = ShortTermPlasticity(shape=(x.shape[-1],), quick_eval=True, chunksize=5)
+    torch_layer = layer.as_torch_layer(device='cpu', dtype=torch.float32)
+
+    expected = np.stack([layer.evaluate(xb[0]), layer.evaluate(xb[1])], axis=0)
+    actual = torch_layer(torch.tensor(xb, dtype=torch.float32)).detach().cpu().numpy()
+
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)

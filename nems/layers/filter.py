@@ -308,8 +308,168 @@ class FiniteImpulseResponse(Layer):
                 rank_4 = tf.reshape(inputs, [-1, input_width, rank, n_outputs])
                 return convolve(rank_4, coefficients)
 
+            def compute_output_shape(self, input_shape):
+                # input_shape: (batch, time, channels) or similar; preserve batch/time
+                try:
+                    batch = input_shape[0]
+                    time = input_shape[1]
+                except Exception:
+                    # Fallback to unknown dims
+                    return (None, None, n_outputs)
+                return (batch, time, n_outputs)
+
         return FiniteImpulseResponseTF(self, new_values=new_values, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a PyTorch layer wrapping FiniteImpulseResponse (FIR).
+        
+        Parameters
+        ----------
+        device : str; default='cpu'
+            PyTorch device ('cpu', 'cuda', etc.)
+        dtype : torch.dtype or None; default=torch.float32
+            PyTorch data type.
+            
+        Returns
+        -------
+        torch.nn.Module
+            A PyTorch module that implements the FIR operation via conv1d.
+        """
+        import torch
+        
+        if dtype is None:
+            dtype = torch.float32
+        
+        stride = int(self.stride)
+        coefficients = self.coefficients  # (taps, n_channels) or (taps, rank, n_filters)
+        
+        # Ensure 3D: (taps, in_channels, out_channels)
+        if coefficients.ndim == 2:
+            coefficients = coefficients[..., np.newaxis]
+        
+        taps, in_channels, out_channels = coefficients.shape
+        
+        # Flip time axis (FIR semantics: newest input is at time t=0)
+        coefficients_flipped = np.flip(coefficients, axis=0)
+        
+        # PyTorch conv1d expects kernel shape (out_channels, in_channels, kernel_size)
+        # We have (kernel_size, in_channels, out_channels)
+        kernel_np = np.transpose(coefficients_flipped, (2, 1, 0))
+        kernel_np = np.ascontiguousarray(kernel_np, dtype=np.float32)
+        
+        is_frozen = self.parameters['coefficients'].is_frozen
+        
+        class FiniteImpulseResponseTorch(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.kernel = torch.nn.Parameter(
+                    torch.tensor(kernel_np, dtype=dtype, device=device),
+                    requires_grad=not is_frozen
+                )
+                self.stride = stride
+                self.taps = taps
+                self.in_channels = in_channels
+                self.out_channels = out_channels
+            
+            def forward(self, x):
+                # Input: (batch, time, in_channels) or (time, in_channels)
+                # Goal: Output (batch, time, out_channels) or (time, out_channels)
+                
+                # Handle case without batch dimension
+                input_2d = (x.ndim == 2)
+                if input_2d:
+                    x = x.unsqueeze(0)  # Add batch dim: (time, in_ch) -> (1, time, in_ch)
+
+                pad_amount = self.taps - 1
+                if x.ndim == 3:
+                    # x: (batch, time, in_channels)
+                    _, _, n_in = x.shape
+                    if n_in != self.in_channels:
+                        raise ValueError(
+                            f"FIR expected in_channels={self.in_channels}, got {n_in}."
+                        )
+                    x_conv = x.transpose(1, 2)
+                    x_padded = torch.nn.functional.pad(x_conv, (pad_amount, 0))
+                    y = torch.nn.functional.conv1d(
+                        x_padded,
+                        self.kernel,
+                        stride=self.stride,
+                    )
+                    y = y.transpose(1, 2)
+                elif x.ndim == 4:
+                    # x: (batch, time, in_channels, n_outputs)
+                    batch_size, _, n_in, n_outputs = x.shape
+                    if n_in != self.in_channels:
+                        raise ValueError(
+                            f"FIR expected in_channels={self.in_channels}, got {n_in}."
+                        )
+                    if n_outputs != self.out_channels:
+                        raise ValueError(
+                            "FIR grouped mode expects input last dim to match "
+                            f"out_channels ({self.out_channels}), got {n_outputs}."
+                        )
+                    # Group channels by output so each output uses its own filter.
+                    x_grouped = x.permute(0, 3, 2, 1).reshape(
+                        batch_size,
+                        n_outputs * n_in,
+                        -1,
+                    )
+                    x_padded = torch.nn.functional.pad(x_grouped, (pad_amount, 0))
+                    y = torch.nn.functional.conv1d(
+                        x_padded,
+                        self.kernel,
+                        stride=self.stride,
+                        groups=n_outputs,
+                    )
+                    y = y.transpose(1, 2)
+                else:
+                    raise ValueError(
+                        "FIR torch layer expects input with 2, 3, or 4 dims "
+                        "(time, channels), (samples, time, channels), or "
+                        "(samples, time, in_channels, outputs)."
+                    )
+                
+                # Remove batch dim if input was 2D
+                if input_2d:
+                    y = y.squeeze(0)
+                
+                return y
+        
+        torch_layer = FiniteImpulseResponseTorch()
+        
+        # Store metadata for sync function
+        torch_layer._nems_kernel_shape = kernel_np.shape
+        torch_layer._original_coeff_shape = coefficients.shape
+        torch_layer._taps = taps
+        torch_layer._in_channels = in_channels
+        torch_layer._out_channels = out_channels
+        
+        return torch_layer
+    
+    def _sync_torch_to_nems(self, param_dict):
+        """Convert PyTorch 'kernel' parameter back to NEMS 'coefficients'.
+        
+        The torch layer stores kernel as (out_channels, in_channels, kernel_size),
+        but NEMS expects coefficients as (taps, in_channels, out_channels).
+        This method undoes the transpose and time flip.
+        """
+        if 'kernel' not in param_dict:
+            return param_dict
+        
+        kernel = param_dict.pop('kernel')  # (out_channels, in_channels, kernel_size)
+        
+        # Undo the transpose: (out_channels, in_channels, kernel_size) -> (kernel_size, in_channels, out_channels)
+        coefficients = np.transpose(kernel, (2, 1, 0))
+        
+        # Undo the time flip
+        coefficients = np.flip(coefficients, axis=0)
+        
+        # If original was 2D, squeeze back
+        if coefficients.shape[-1] == 1:
+            coefficients = coefficients[..., 0]
+        
+        param_dict['coefficients'] = coefficients
+        return param_dict
 
     def _define_tf_broadcasting(self, tf, input_shape, new_c):
         """Internal for `as_tensorflow_layer`.
@@ -339,7 +499,13 @@ class FiniteImpulseResponse(Layer):
         # Only the number of outputs matters, this drops the batch dimension.
         # TODO: This might mess up with multiple batches similar to WC?
         #       Need to check if list?
-        fake_inputs = np.empty(shape=input_shape[1:])
+        fake_shape = []
+        for dim in input_shape[1:]:
+            if dim is None:
+                fake_shape.append(1)
+            else:
+                fake_shape.append(int(dim))
+        fake_inputs = np.empty(shape=tuple(fake_shape))
         new_inputs, broadcast_c, insert_dim = self._broadcast(fake_inputs, new_c)
         new_coefs_shape = list(new_c.shape[:-1]) + [broadcast_c.shape[-1]]
         new_inputs_shape = list(new_inputs.shape)
@@ -875,7 +1041,144 @@ class STRF(FiniteImpulseResponse):
 
                 return out
 
+            def compute_output_shape(self, input_shape):
+                try:
+                    batch = input_shape[0]
+                    time = input_shape[1]
+                except Exception:
+                    return (None, None, n_outputs)
+                return (batch, time, n_outputs)
+
         return STRFTF(self, new_values=new_values, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a native torch implementation for STRF."""
+        import torch
+        import torch.nn.functional as F
+
+        if dtype is None:
+            dtype = torch.float32
+
+        values = {
+            'wcoefficients': np.asarray(self.wcoefficients, dtype=np.float32),
+            'coefficients': np.asarray(self.coefficients, dtype=np.float32),
+            'shift': np.asarray(self.parameters['shift'].values, dtype=np.float32),
+            'alpha': np.asarray(self.parameters['alpha'].values, dtype=np.float32),
+        }
+        frozen = {
+            name: self.parameters[name].is_frozen
+            for name in ('wcoefficients', 'coefficients', 'shift', 'alpha')
+        }
+
+        stride = int(self.stride)
+        skip_alpha = float(self.skip_alpha)
+        activation = self.activation
+        include_anticausal = bool(self.include_anticausal)
+        fir_len = int(self.fshape[0])
+
+        class STRFTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                for name in ('wcoefficients', 'coefficients', 'shift', 'alpha'):
+                    setattr(
+                        self,
+                        name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[name], dtype=dtype, device=device),
+                            requires_grad=not frozen[name],
+                        ),
+                    )
+
+            def _apply_fir(self, weighted):
+                # weighted: (batch, time, rank[, n_outputs])
+                if weighted.ndim == 3:
+                    weighted = weighted.unsqueeze(-1)
+                if weighted.ndim != 4:
+                    raise ValueError(
+                        "STRFTorch weighted input must be 3D or 4D after spectral projection."
+                    )
+
+                batch_size, time_steps, rank_dim, n_outputs = weighted.shape
+                x = weighted.permute(0, 3, 1, 2)  # (batch, n_outputs, time, rank)
+
+                if include_anticausal:
+                    pre_length = int(np.floor(fir_len / 2)) - 1
+                    post_length = fir_len - pre_length - 1
+                else:
+                    pre_length = fir_len - 1
+                    post_length = 0
+
+                x = F.pad(x, (0, 0, pre_length, post_length))
+
+                coefficients = self.coefficients
+                if coefficients.ndim == 2:
+                    coefficients = coefficients.unsqueeze(-1)
+                # torch conv is cross-correlation; numpy STRF path is scipy convolution.
+                # Net effect of numpy path is time-reversed coefficients.
+                coefficients = torch.flip(coefficients, dims=[0])
+                kernel = coefficients.permute(2, 0, 1).unsqueeze(1)
+
+                out = F.conv2d(
+                    x,
+                    kernel,
+                    stride=(stride, 1),
+                    groups=int(n_outputs),
+                )  # (batch, n_outputs, time, 1)
+                out = out.squeeze(-1).permute(0, 2, 1)  # (batch, time, n_outputs)
+                return out
+
+            def forward(self, inputs):
+                input_2d = (inputs.ndim == 2)
+                if input_2d:
+                    inputs = inputs.unsqueeze(0)
+                if inputs.ndim != 3:
+                    raise ValueError(
+                        "STRFTorch expects (time, channels) or "
+                        "(samples, time, channels) input."
+                    )
+
+                weighted = torch.tensordot(inputs, self.wcoefficients, dims=([2], [0]))
+
+                if fir_len > 1:
+                    out = self._apply_fir(weighted)
+                else:
+                    # Match numpy path for single-tap FIR.
+                    out = weighted
+                    if out.ndim == 4 and out.shape[2] == 1:
+                        out = out[:, :, 0, :]
+                    if out.ndim != 3:
+                        raise ValueError(
+                            "STRFTorch single-tap mode currently requires rank=1."
+                        )
+
+                out = out + self.shift
+
+                if skip_alpha < 0:
+                    if inputs.shape[-1] < out.shape[-1]:
+                        head = out[..., :inputs.shape[-1]] + (inputs * self.alpha)
+                        tail = out[..., inputs.shape[-1]:]
+                        out = torch.cat([head, tail], dim=-1)
+                    else:
+                        out = out + (inputs[..., :out.shape[-1]] * self.alpha)
+
+                if activation == 'relu':
+                    out = torch.relu(out)
+
+                if skip_alpha > 0:
+                    if inputs.shape[-1] < out.shape[-1]:
+                        head = out[..., :inputs.shape[-1]] + (inputs * self.alpha)
+                        tail = out[..., inputs.shape[-1]:]
+                        out = torch.cat([head, tail], dim=-1)
+                    else:
+                        out = out + (inputs[..., :out.shape[-1]] * self.alpha)
+
+                if input_2d:
+                    out = out.squeeze(0)
+                return out
+
+        return STRFTorch()
 
     """ TODO: Make sure simply of to inherit from FiniteImpulseResponse?? """
     #def _define_tf_broadcasting(self, tf, input_shape, new_c):

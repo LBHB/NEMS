@@ -5,7 +5,21 @@ import numpy as np
 
 class Backend:
 
-    def __init__(self, nems_model, data, verbose=1, eval_kwargs=None, **backend_options):
+    @classmethod
+    def is_available(cls):
+        """Return `(available, reason)` for runtime backend availability."""
+        return True, ""
+
+    def __init__(
+        self,
+        nems_model,
+        data,
+        verbose=1,
+        eval_kwargs=None,
+        prepared_input=None,
+        backend_payload=None,
+        **backend_options,
+    ):
         """Interface between NEMS Models and optimization libraries.
 
         Each Backend must implement `_build`, `_fit`, and `predict` methods.
@@ -25,12 +39,25 @@ class Backend:
         """
         self.nems_model = nems_model
         self.verbose = verbose
+        self.prepared_input = prepared_input
+        self.backend_payload = backend_payload
         if eval_kwargs is None: eval_kwargs = {}
         self.model = self._build(
-            data, eval_kwargs=eval_kwargs, **backend_options
+            data,
+            eval_kwargs=eval_kwargs,
+            prepared_input=prepared_input,
+            backend_payload=backend_payload,
+            **backend_options,
             )
 
-    def _build(self, data, eval_kwargs=None, **backend_options):
+    def _build(
+        self,
+        data,
+        eval_kwargs=None,
+        prepared_input=None,
+        backend_payload=None,
+        **backend_options,
+    ):
         """Construct whatever object this Backend uses for fitting/predicting.
         
         Parameters
@@ -51,7 +78,14 @@ class Backend:
         """
         raise NotImplementedError
         
-    def _fit(self, data, eval_kwargs=None, **kwargs):
+    def _fit(
+        self,
+        data,
+        eval_kwargs=None,
+        prepared_input=None,
+        backend_payload=None,
+        **kwargs,
+    ):
         """Call Backend.model.fit() or equivalent.
         
         This method should update parameters in-place for `Backend.model` and

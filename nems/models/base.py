@@ -16,9 +16,19 @@ from nems.visualization import plot_model, plot_model_outputs, plot_model_list
 from nems.tools.lookup import lookup_fn_at
 from nems.tools.arrays import one_or_more_nan
 from nems.models.dataset import DataSet
+from nems.models.input_adapter import InputAdapter
 # Temporarily import layers to make sure they're registered in keyword_lib
 import nems.layers
 del nems.layers
+
+
+def _optional_tensorflow():
+    """Import tensorflow if available, otherwise return None."""
+    try:
+        import tensorflow as tf
+    except Exception:  # noqa: BLE001
+        return None
+    return tf
 
 
 class Model:
@@ -452,17 +462,50 @@ class Model:
         
         """
 
-        if not isinstance(input, DataSet):
-            # Package arrays and/or dicts in a DataSet
+        tf_module = _optional_tensorflow()
+        prepared = InputAdapter.prepare(
+            mode='evaluate',
+            input=input,
+            input_name=input_name,
+            state=state,
+            state_name=state_name,
+            output_name=output_name,
+            dtype=self.dtype,
+            tf_module=tf_module,
+            prefer_dataset=as_dataset,
+        )
+        input = prepared.input
+        input_name = prepared.input_name
+
+        if (
+            InputAdapter._is_tf_dataset(input, tf_module)
+            or InputAdapter._is_tf_sequence(input, tf_module)
+        ):
+            if return_full_data or as_dataset:
+                raise NotImplementedError(
+                    "Full-data evaluate is not supported for tf.data.Dataset/"
+                    "tf.keras.utils.Sequence inputs. Use Model.predict for "
+                    "backend-native forward output."
+                )
+            if self.backend is None:
+                raise ValueError(
+                    "Dataset/Sequence evaluate requires an initialized backend. "
+                    "Fit the model first with backend='tf'."
+                )
+            return self.backend.predict(input, batch_size=batch_size)
+
+        data = prepared.data
+        if data is None:
+            # Fallback for non-array payloads where legacy evaluate path
+            # still expects a DataSet.
             data = DataSet(
                 input=input, state=state, input_name=input_name,
                 state_name=state_name, output_name=output_name,
                 dtype=self.dtype
             )
-        else:
-            # Input should already be a properly formatted DataSet
-            # (for example, passed by Model.fit)
-            data = input
+
+        if (batch_size != 0) and prepared.was_unbatched and hasattr(data, 'prepend_samples'):
+            data = data.prepend_samples()
 
         if batch_size == 0:
             # No reason to do any batching, data should be formatted as
@@ -479,12 +522,12 @@ class Model:
             # of samples/trials.
 
             batch_out = list(self.generate_batch_data(
-                input, state=state, input_name=input_name, state_name=state_name,
+                data, state=state, input_name=input_name, state_name=state_name,
                 output_name=output_name, n=n, batch_size=batch_size,
                 permute_batches=permute_batches, debug_nans=debug_nans,
                 use_existing_maps=use_existing_maps
                 ))
-            all_outputs = DataSet.concatenate_sample_outputs(batch_out)
+            all_outputs = InputAdapter.concatenate_sample_outputs(batch_out)
             # Inputs (and any targets) should not have changed
             data.outputs = all_outputs
 
@@ -528,13 +571,33 @@ class Model:
         
         """
     
-        if not isinstance(input, DataSet):
-            # Package arrays and/or dicts in a DataSet
+        tf_module = _optional_tensorflow()
+        prepared = InputAdapter.prepare(
+            mode='evaluate',
+            input=input,
+            eval_kwargs=eval_kwargs,
+            input_name=eval_kwargs.get('input_name'),
+            state=eval_kwargs.get('state'),
+            state_name=eval_kwargs.get('state_name'),
+            output_name=eval_kwargs.get('output_name'),
+            dtype=self.dtype,
+            tf_module=tf_module,
+        )
+        data = prepared.data
+        if (
+            InputAdapter._is_tf_dataset(prepared.input, tf_module)
+            or InputAdapter._is_tf_sequence(prepared.input, tf_module)
+        ):
+            raise NotImplementedError(
+                "generate_batch_data does not support tf.data.Dataset/"
+                "tf.keras.utils.Sequence inputs. Use Model.evaluate or "
+                "Model.predict with backend-native paths instead."
+            )
+        if data is None:
             data = DataSet(input=input, **eval_kwargs)
-        else:
-            # Input should already be a properly formatted DataSet
-            # (for example, passed by Model.fit)
-            data = input
+
+        if (batch_size != 0) and prepared.was_unbatched and hasattr(data, 'prepend_samples'):
+            data = data.prepend_samples()
 
         if n is not None: n -= 1
         else: n = len(self.layers)-1
@@ -556,7 +619,7 @@ class Model:
                 del data_generator
                 del layer_data
 
-            batch_out = DataSet.concatenate_sample_outputs(sample_out)
+            batch_out = InputAdapter.concatenate_sample_outputs(sample_out)
             batch.outputs = batch_out
             yield batch
 
@@ -638,10 +701,30 @@ class Model:
 
         """
 
-        if not isinstance(input, DataSet):
+        tf_module = _optional_tensorflow()
+        prepared = InputAdapter.prepare(
+            mode='evaluate',
+            input=input,
+            eval_kwargs=eval_kwargs,
+            input_name=eval_kwargs.get('input_name'),
+            state=eval_kwargs.get('state'),
+            state_name=eval_kwargs.get('state_name'),
+            output_name=eval_kwargs.get('output_name'),
+            dtype=self.dtype,
+            tf_module=tf_module,
+        )
+        data = prepared.data
+        if (
+            InputAdapter._is_tf_dataset(prepared.input, tf_module)
+            or InputAdapter._is_tf_sequence(prepared.input, tf_module)
+        ):
+            raise NotImplementedError(
+                "generate_layer_data does not support tf.data.Dataset/"
+                "tf.keras.utils.Sequence inputs. Use Model.evaluate or "
+                "Model.predict with backend-native paths instead."
+            )
+        if data is None:
             data = DataSet(input, **eval_kwargs)
-        else:
-            data = input
 
         max_n = len(self.layers)
         previous_output = 'not None'  # Only for setting `inplace_ok` flag.
@@ -850,12 +933,124 @@ class Model:
 
               Rough idea: return all arrays from data that were not present
               in input.
+
+        Set `return_raw=True` to return a dict of outputs from the backend
+        forward pass (or a best-effort output dict from numpy evaluate fallback).
         
         """
-        return self.evaluate(input, return_full_data=return_full_data, **eval_kwargs)
+        def _get_output_name():
+            output_name = eval_kwargs.get('output_name', self.output_name)
+            if output_name is None:
+                output_name = DataSet.default_output
+            return output_name
+
+        def _ensure_output_dict(prediction):
+            if isinstance(prediction, dict):
+                return prediction
+            if isinstance(prediction, (list, tuple)):
+                return {f'output_{i}': v for i, v in enumerate(prediction)}
+            return {_get_output_name(): prediction}
+
+        def _select_default_output(prediction):
+            if isinstance(prediction, dict):
+                if len(prediction) == 1:
+                    return next(iter(prediction.values()))
+                output_name = _get_output_name()
+                if output_name in prediction:
+                    return prediction[output_name]
+            if isinstance(prediction, (list, tuple)):
+                if len(prediction) == 1:
+                    return prediction[0]
+                return prediction[-1]
+            return prediction
+
+        def _extract_output_dict(full_prediction):
+            if not isinstance(full_prediction, dict):
+                return _ensure_output_dict(full_prediction)
+
+            output_keys = {DataSet.default_output}
+            if self.output_name is not None:
+                output_keys.add(self.output_name)
+            for layer in self.layers:
+                for key in getattr(layer.data_map, 'out', []):
+                    if key is not None:
+                        output_keys.add(key)
+            filtered = {k: v for k, v in full_prediction.items() if k in output_keys}
+            if len(filtered) > 0:
+                return filtered
+            return _ensure_output_dict(full_prediction)
+
+        def _maybe_squeeze_adapter_batch(prediction):
+            if not getattr(prepared, 'auto_batched', False):
+                return prediction
+            return InputAdapter.squeeze_singleton_batch_outputs(prediction)
+
+        backend_first = eval_kwargs.pop('backend_first', True)
+        return_raw = eval_kwargs.pop(
+            'return_raw', eval_kwargs.pop('raw_backend_output', False)
+        )
+        prepared = InputAdapter.prepare(
+            mode='predict',
+            input=input,
+            eval_kwargs=eval_kwargs,
+            backend_first=backend_first,
+            tf_module=_optional_tensorflow(),
+        )
+        input = prepared.input
+        eval_kwargs = prepared.eval_kwargs
+
+        # For numpy/evaluate fallback paths, preserve the original rank
+        # semantics expected by the legacy evaluate loop.
+        fallback_input = input
+        if getattr(prepared, 'auto_batched', False):
+            fallback_input = InputAdapter.squeeze_singleton_batch_outputs(input)
+        backend_eval_kwargs = dict(eval_kwargs)
+        fallback_eval_kwargs = dict(eval_kwargs)
+        fallback_eval_kwargs.pop('_adapter_prebatched', None)
+
+        if return_full_data and (not return_raw):
+            # Backend predict APIs only return model outputs, not full DataSet.
+            return self.evaluate(
+                fallback_input, return_full_data=return_full_data, **fallback_eval_kwargs
+            )
+
+        if backend_first and (self.backend is not None) and not isinstance(input, DataSet):
+            # SciPyBackend.predict delegates back to Model.predict; skip it here
+            # to avoid recursion and preserve numpy/scipy evaluate behavior.
+            backend_name = self.backend.__class__.__name__.lower()
+            if 'scipy' not in backend_name:
+                try:
+                    prediction = self.backend.predict(
+                        input, raw_output=return_raw, **backend_eval_kwargs
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.debug(
+                        "Backend predict failed; falling back to Model.evaluate: %s",
+                        exc,
+                    )
+                else:
+                    if prediction is not None:
+                        if return_raw:
+                            return _maybe_squeeze_adapter_batch(
+                                _ensure_output_dict(prediction)
+                            )
+                        return _maybe_squeeze_adapter_batch(
+                            _select_default_output(prediction)
+                        )
+
+        if return_raw:
+            prediction = self.evaluate(
+                fallback_input, return_full_data=True, **fallback_eval_kwargs
+            )
+            return _maybe_squeeze_adapter_batch(_extract_output_dict(prediction))
+
+        prediction = self.evaluate(
+            fallback_input, return_full_data=False, **fallback_eval_kwargs
+        )
+        return _maybe_squeeze_adapter_batch(_select_default_output(prediction))
         
     def fit(self, input, target, target_name=None, prediction_name=None,
-            backend='scipy', fitter_options=None, backend_options=None,
+            backend='torch', fitter_options=None, backend_options=None,
             verbose=1, in_place=False, freeze_layers=None, progress_fun=None,
             **eval_kwargs):
         """Optimize model parameters to match `Model.evaluate(input)` to target.
@@ -887,10 +1082,11 @@ class Model:
             TODO support dict for multiple predictions to multiple targets.
             Name of model output to compare to target. If not specified,
             the last Layer output will be used.
-        backend : str; default='scipy'.
+        backend : str; default='torch'.
             Determines how the Model will be fit.
-            If 'scipy' : Use `scipy.optimize.minimize(method='L-BFGS-B')`.
+            If 'torch' : Use PyTorch.
             If 'tf'    : Use TensorFlow. Also aliased as 'tensorflow'.
+            If 'scipy' : Use `scipy.optimize.minimize(method='L-BFGS-B')`.
             TODO: any other options we want to support?
             See `nems.backends`.
         fitter_options : dict; optional.
@@ -913,51 +1109,42 @@ class Model:
 
         """
 
-        if backend == 'tf':
-            import tensorflow as tf
+        backend_name = backend.lower() if isinstance(backend, str) else backend
+        tf_module = _optional_tensorflow()
+        if (backend_name in ('tf', 'tensorflow')) and (tf_module is None):
+            raise ImportError(
+                "TensorFlow backend requested, but TensorFlow is not installed."
+            )
 
         if fitter_options is None: fitter_options = {}
         if backend_options is None: backend_options = {}
 
-        # Initialize DataSet unless input is generator
-        if isinstance(input, DataSet):
-            input, target = (input['input'], input['target'])
-            data=DataSet
-
-        elif isinstance(input, tf.data.Dataset):
-            data=input
-            data.data_format = 'tf.data.Dataset'
-
-        elif isinstance(input, tf.keras.utils.Sequence):
-            data=input
-            data.data_format = 'tf.keras.utils.Sequence'
-
-        else:
-            data = DataSet(
-                input, target=target, target_name=target_name,
-                prediction_name=prediction_name, **eval_kwargs
-                )
-        if data.data_format == 'array':
-            tdata = data
-            tinput = input
-
-        elif (data.data_format == 'tf.data.Dataset') or (data.data_format == 'tf.keras.utils.Sequence'):
-            input_keys = input.input_keys
-            data_iter = iter(input)
-            slice_data = next(data_iter)
-            if isinstance(slice_data, dict):
-                tinput = {k: slice_data[k] for k in input_keys}
-            elif isinstance(slice_data, tuple):
-                tinput = {k:slice_data[0][k] for k in input_keys}
-
-        else:
-            tdata = DataSet(input[0][0], target=input[0][1], target_name=target_name,
-                            prediction_name=prediction_name, **eval_kwargs)
-            tinput = input[0][0]
-        if (eval_kwargs.get('batch_size', 0) != 0) and (data.data_format != 'tf.data.Dataset') and (data.data_format != 'tf.keras.utils.Sequence'):
+        prepared = InputAdapter.prepare(
+            mode='fit',
+            input=input,
+            target=target,
+            target_name=target_name,
+            prediction_name=prediction_name,
+            eval_kwargs=eval_kwargs,
+            backend_name=backend_name,
+            tf_module=tf_module,
+        )
+        data = prepared.data
+        tinput = prepared.probe_input
+        eval_kwargs = prepared.eval_kwargs
+        if (
+            getattr(prepared, 'data_format', None) == 'array'
+            and getattr(prepared, 'was_unbatched', False)
+        ):
+            # `Model.evaluate(batch_size=0)` still expects legacy time-first
+            # arrays. The backend payload remains batch-first; only this
+            # compatibility pre-evaluate probe is de-batched.
+            tinput = InputAdapter.squeeze_singleton_batch_outputs(tinput)
+        if prepared.requires_sample_broadcast(eval_kwargs.get('batch_size', 0)):
             # Broadcast prior to passing to Backend so that those details
             # only have to be tracked once.
-            data = data.as_broadcasted_samples()
+            data = prepared.broadcasted_data()
+        backend_payload = prepared.to_backend_payload(data_override=data)
 
         # Evaluate once prior to fetching backend, to ensure all DataMaps are
         # up to date and include outputs.
@@ -974,9 +1161,17 @@ class Model:
         # backend is initialized. Is this actually true???
         if ~in_place | (new_model.backend is None):
             backend_class = get_backend(name=backend)
+            if hasattr(backend_class, 'is_available'):
+                backend_available, backend_reason = backend_class.is_available()
+                if not backend_available:
+                    reason_text = f": {backend_reason}" if backend_reason else ""
+                    raise NotImplementedError(
+                        f"Backend '{backend}' is unavailable{reason_text}"
+                    )
             # Build backend model.
             backend_obj = backend_class(
                 new_model, data, verbose=verbose, eval_kwargs=eval_kwargs,
+                prepared_input=prepared, backend_payload=backend_payload,
                 **backend_options
                 )
             new_model.backend = backend_obj
@@ -984,7 +1179,9 @@ class Model:
             log.info('Using in-place backend')
         # Fit backend, save results.
         fit_results = new_model.backend._fit(
-            data, verbose=verbose, eval_kwargs=eval_kwargs, **fitter_options
+            data, verbose=verbose, eval_kwargs=eval_kwargs,
+            prepared_input=prepared, backend_payload=backend_payload,
+            **fitter_options
             )
         new_model.results = fit_results
 
@@ -1909,7 +2106,7 @@ class Model_List:
         return self.best_fit
     
     def fit(self, input, target=None, target_name=None, prediction_name=None,
-            backend='scipy', fitter_options=None, backend_options=None,
+            backend='torch', fitter_options=None, backend_options=None,
             verbose=1, in_place=False, freeze_layers=None, **eval_kwargs):
         """
         Fits all models in list, updates our fit_list, and returns a list of

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Backend Parity Validation"
+  short_description: "TensorFlow vs PyTorch ferret-data parity check."
+  default_prompt: "Compare TensorFlow and PyTorch backend fit metrics on ferret data and report parity status."

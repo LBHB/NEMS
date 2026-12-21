@@ -143,6 +143,66 @@ class StateGain(Layer):
 
         return StateGainTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of StateGain."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        gain_val = np.asarray(self.parameters['gain'].values, dtype=np.float32)
+        offset_val = np.asarray(self.parameters['offset'].values, dtype=np.float32)
+        gain_frozen = self.parameters['gain'].is_frozen
+        offset_frozen = self.parameters['offset'].is_frozen
+
+        class StateGainTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                self.gain = torch.nn.Parameter(
+                    torch.tensor(gain_val, dtype=dtype, device=device),
+                    requires_grad=not gain_frozen,
+                )
+                self.offset = torch.nn.Parameter(
+                    torch.tensor(offset_val, dtype=dtype, device=device),
+                    requires_grad=not offset_frozen,
+                )
+
+            def _forward_2d(self, input_, state_):
+                if self.gain.shape[0] == state_.shape[1]:
+                    with_gain = torch.matmul(state_, self.gain) * input_
+                else:
+                    with_gain = (
+                        torch.matmul(state_, self.gain[1:, :]) + self.gain[0:1, :]
+                    ) * input_
+
+                if self.offset.shape[0] == state_.shape[1]:
+                    with_offset = with_gain + torch.matmul(state_, self.offset)
+                else:
+                    with_offset = (
+                        with_gain
+                        + self.offset[0:1, :]
+                        + torch.matmul(state_, self.offset[1:, :])
+                    )
+                return with_offset
+
+            def forward(self, input, state):
+                if (input.ndim == 2) and (state.ndim == 2):
+                    return self._forward_2d(input, state)
+                if (input.ndim == 3) and (state.ndim == 3):
+                    outputs = [
+                        self._forward_2d(input[i], state[i])
+                        for i in range(input.shape[0])
+                    ]
+                    return torch.stack(outputs, dim=0)
+                raise ValueError(
+                    "StateGainTorch expects (time, channels)/(time, states) or "
+                    "(samples, time, channels)/(samples, time, states)."
+                )
+
+        return StateGainTorch()
+
 
 # Author: SVD, 2022-09-15.
 class StateDexp(Layer):
@@ -350,6 +410,118 @@ class StateDexp(Layer):
 
         return SDexpTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of StateDexp."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        parameter_names = (
+            'base_g', 'amp_g', 'kappa_g', 'offset_g',
+            'base_d', 'amp_d', 'kappa_d', 'offset_d',
+        )
+        values = {
+            name: np.asarray(self.parameters[name].values, dtype=np.float32)
+            for name in parameter_names
+        }
+        frozen = {
+            name: self.parameters[name].is_frozen
+            for name in parameter_names
+        }
+        per_channel = bool(self.per_channel)
+
+        class StateDexpTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                for name in parameter_names:
+                    setattr(
+                        self,
+                        name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[name], dtype=dtype, device=device),
+                            requires_grad=not frozen[name],
+                        ),
+                    )
+
+            @staticmethod
+            def _dexp(s, b, a, k, o):
+                return b + a * torch.exp(-torch.exp(-torch.exp(k) * (s - o)))
+
+            def _forward_2d(self, input_, state_):
+                n_states = self.base_g.shape[0]
+                n_inputs = self.base_g.shape[1]
+                state_ = state_[..., :n_states]
+
+                if per_channel:
+                    if input_.shape[-1] > 1:
+                        raise ValueError(
+                            "StateDexp per-channel option only supports 1-channel input."
+                        )
+                    sg = torch.empty_like(state_)
+                    sd = torch.empty_like(state_)
+                    for i in range(n_states):
+                        s = state_[..., i]
+                        sg[..., i] = self._dexp(
+                            s,
+                            self.base_g[i, 0],
+                            self.amp_g[i, 0],
+                            self.kappa_g[i, 0],
+                            self.offset_g[i, 0],
+                        )
+                        sd[..., i] = self._dexp(
+                            s,
+                            self.base_d[i, 0],
+                            self.amp_d[i, 0],
+                            self.kappa_d[i, 0],
+                            self.offset_d[i, 0],
+                        )
+                else:
+                    sg = torch.empty_like(input_)
+                    sd = torch.empty_like(input_)
+                    for i in range(n_inputs):
+                        s = state_
+                        sg[..., i] = torch.sum(
+                            self._dexp(
+                                s,
+                                self.base_g[:, i],
+                                self.amp_g[:, i],
+                                self.kappa_g[:, i],
+                                self.offset_g[:, i],
+                            ),
+                            dim=1,
+                        )
+                        sd[..., i] = torch.sum(
+                            self._dexp(
+                                s,
+                                self.base_d[:, i],
+                                self.amp_d[:, i],
+                                self.kappa_d[:, i],
+                                self.offset_d[:, i],
+                            ),
+                            dim=1,
+                        )
+
+                return sg * input_ + sd
+
+            def forward(self, input, state):
+                if (input.ndim == 2) and (state.ndim == 2):
+                    return self._forward_2d(input, state)
+                if (input.ndim == 3) and (state.ndim == 3):
+                    outputs = [
+                        self._forward_2d(input[i], state[i])
+                        for i in range(input.shape[0])
+                    ]
+                    return torch.stack(outputs, dim=0)
+                raise ValueError(
+                    "StateDexpTorch expects (time, channels)/(time, states) or "
+                    "(samples, time, channels)/(samples, time, states)."
+                )
+
+        return StateDexpTorch()
+
     
 class StateHinge(Layer):
     
@@ -517,6 +689,80 @@ class StateHinge(Layer):
                 return with_offset
 
         return StateGainTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a torch implementation of StateHinge."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        parameter_names = ('gain1', 'gain2', 'offset1', 'offset2', 'x0')
+        values = {
+            name: np.asarray(self.parameters[name].values, dtype=np.float32)
+            for name in parameter_names
+        }
+        frozen = {
+            name: self.parameters[name].is_frozen
+            for name in parameter_names
+        }
+        match_sign = bool(self.match_sign)
+
+        class StateHingeTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                for name in parameter_names:
+                    setattr(
+                        self,
+                        name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[name], dtype=dtype, device=device),
+                            requires_grad=not frozen[name],
+                        ),
+                    )
+
+            def _matched_params(self):
+                gain2 = self.gain2
+                offset2 = self.offset2
+                if match_sign:
+                    gain2 = torch.abs(gain2) * torch.sign(self.gain1)
+                    offset2 = torch.abs(offset2) * torch.sign(self.offset1)
+                return gain2, offset2
+
+            def _forward_2d(self, input_, state_):
+                gain2, offset2 = self._matched_params()
+
+                s_ = state_[..., None] - self.x0[None, ...]
+                sp = s_ * (s_ > 0)
+                sn = s_ * (s_ < 0)
+
+                g = (
+                    torch.tensordot(sn, self.gain1, dims=([1], [0]))
+                    + torch.tensordot(sp, gain2, dims=([1], [0]))
+                )[:, 0, :]
+                d = (
+                    torch.tensordot(sn, self.offset1, dims=([1], [0]))
+                    + torch.tensordot(sp, offset2, dims=([1], [0]))
+                )[:, 0, :]
+                return g * input_ + d
+
+            def forward(self, input, state):
+                if (input.ndim == 2) and (state.ndim == 2):
+                    return self._forward_2d(input, state)
+                if (input.ndim == 3) and (state.ndim == 3):
+                    outputs = [
+                        self._forward_2d(input[i], state[i])
+                        for i in range(input.shape[0])
+                    ]
+                    return torch.stack(outputs, dim=0)
+                raise ValueError(
+                    "StateHingeTorch expects (time, channels)/(time, states) or "
+                    "(samples, time, channels)/(samples, time, states)."
+                )
+
+        return StateHingeTorch()
 
 
 class HRTF(Layer):
@@ -930,7 +1176,9 @@ class HRTFGainLayer(Layer):
         from nems.backends.tf import NemsKerasLayer
 
         location_ranges = self.location_ranges
-        dist_atten = self.dist_atten
+        # HRTFGainLayer is spatial-only; keep compatibility if old models
+        # carried a distance attenuation attribute.
+        dist_atten = getattr(self, 'dist_atten', 0.0)
         num_sources = self.num_sources
         parent_layer = self  # Capture the parent layer
 
@@ -938,14 +1186,15 @@ class HRTFGainLayer(Layer):
             def call(self, inputs):
                 dlc = inputs  # (batch, time, 4)
 
-                # Handle extra sample dimension during training
-                input_shape = tf.shape(dlc)
+                # Preserve real batch dimension; only promote unbatched rank-2 input.
                 ndim = len(dlc.shape)
-
-                if ndim == 3:  # Extra sample dimension present during training
-                    dlc = dlc[0]  # Remove sample dimension
-                    # After removing sample dim, dlc is now (time, 4), need to add batch dim back
-                    dlc = tf.expand_dims(dlc, 0)  # Make it (1, time, 4)
+                if ndim == 2:
+                    dlc = tf.expand_dims(dlc, 0)
+                elif ndim != 3:
+                    raise ValueError(
+                        "HRTFGainLayerTF expects input rank 2 or 3 "
+                        "(time, features) or (batch, time, features)."
+                    )
 
                 batch_size = tf.shape(dlc)[0]
                 time_steps = tf.shape(dlc)[1]
@@ -1099,6 +1348,111 @@ class HRTFGainLayer(Layer):
                 return c0 * (1 - xd) + c1 * xd
 
         return HRTFGainLayerTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build torch equivalent of HRTF gain interpolation layer."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        values = {
+            'hrtf_gains': np.asarray(self.parameters['hrtf_gains'].values, dtype=np.float32),
+        }
+        frozen = {
+            'hrtf_gains': self.parameters['hrtf_gains'].is_frozen,
+        }
+        location_ranges = dict(self.location_ranges)
+        num_sources = int(self.num_sources)
+
+        class HRTFGainLayerTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                self.hrtf_gains = torch.nn.Parameter(
+                    torch.tensor(values['hrtf_gains'], dtype=dtype, device=device),
+                    requires_grad=not frozen['hrtf_gains'],
+                )
+
+            @staticmethod
+            def _bilinear_interpolation(grid, x_coords, y_coords):
+                # grid: (az_bins, el_bins, freq_bins)
+                x_coords = torch.clamp(x_coords, 0.0, float(grid.shape[0] - 1))
+                y_coords = torch.clamp(y_coords, 0.0, float(grid.shape[1] - 1))
+
+                x0 = torch.floor(x_coords).long()
+                x1 = torch.clamp(x0 + 1, max=grid.shape[0] - 1)
+                y0 = torch.floor(y_coords).long()
+                y1 = torch.clamp(y0 + 1, max=grid.shape[1] - 1)
+
+                xd = (x_coords - x0.to(x_coords.dtype)).unsqueeze(1)
+                yd = (y_coords - y0.to(y_coords.dtype)).unsqueeze(1)
+
+                c00 = grid[x0, y0]
+                c01 = grid[x0, y1]
+                c10 = grid[x1, y0]
+                c11 = grid[x1, y1]
+
+                c0 = c00 * (1.0 - yd) + c01 * yd
+                c1 = c10 * (1.0 - yd) + c11 * yd
+                return c0 * (1.0 - xd) + c1 * xd
+
+            def _bilinear_interpolation_binaural(self, grid, az_coords, el_coords):
+                left = self._bilinear_interpolation(grid[..., 0], az_coords, el_coords)
+                right = self._bilinear_interpolation(grid[..., 1], az_coords, el_coords)
+                return torch.stack([left, right], dim=-1)
+
+            def forward(self, dlc):
+                squeeze_batch = False
+                if dlc.ndim == 2:
+                    dlc = dlc.unsqueeze(0)
+                    squeeze_batch = True
+                if dlc.ndim != 3:
+                    raise ValueError(
+                        "HRTFGainLayerTorch expects (time, channels) or "
+                        "(samples, time, channels) input."
+                    )
+
+                batch_size, time_steps = dlc.shape[:2]
+                freq_bins = int(self.hrtf_gains.shape[2])
+                ears = int(self.hrtf_gains.shape[3])
+
+                locations = torch.zeros(
+                    (batch_size, num_sources, time_steps, 3),
+                    dtype=dlc.dtype,
+                    device=dlc.device,
+                )
+                locations[:, 0, :, 0] = dlc[:, :, 1]
+                locations[:, 1, :, 0] = dlc[:, :, 3]
+
+                az_min, az_max = location_ranges['azimuth']
+                el_min, el_max = location_ranges['elevation']
+                az_bins = int(self.hrtf_gains.shape[0])
+                el_bins = int(self.hrtf_gains.shape[1])
+
+                az_coords = (locations[..., 0] - az_min) / (az_max - az_min) * (az_bins - 1)
+                el_range = el_max - el_min
+                if el_range > 0:
+                    el_coords = (locations[..., 1] - el_min) / el_range * (el_bins - 1)
+                else:
+                    el_coords = torch.zeros_like(locations[..., 1])
+
+                az_flat = az_coords.reshape(-1)
+                el_flat = el_coords.reshape(-1)
+                interpolated = self._bilinear_interpolation_binaural(
+                    self.hrtf_gains,
+                    az_flat,
+                    el_flat,
+                )
+
+                gains = interpolated.reshape(batch_size, num_sources, time_steps, freq_bins, ears)
+                output = gains.permute(0, 2, 1, 3, 4)
+                if squeeze_batch:
+                    output = output[0]
+                return output
+
+        return HRTFGainLayerTorch()
 
 
 # class HRTFGainLayerSinCos(Layer):
@@ -1771,9 +2125,13 @@ class HRTFGainLayerSinCos(Layer):
         class HRTFGainLayerSinCosTF(NemsKerasLayer):
             def call(self_tf, inputs):
                 dlc = inputs
-                if len(dlc.shape) == 3:
-                    dlc = dlc[0]
+                if len(dlc.shape) == 2:
                     dlc = tf.expand_dims(dlc, 0)
+                elif len(dlc.shape) != 3:
+                    raise ValueError(
+                        "HRTFGainLayerSinCosTF expects input rank 2 or 3 "
+                        "(time, features) or (batch, time, features)."
+                    )
 
                 batch_size = tf.shape(dlc)[0]
                 time_steps = tf.shape(dlc)[1]
@@ -1825,12 +2183,15 @@ class HRTFGainLayerSinCos(Layer):
             def _tf_circular_bilinear_interpolation(self, grid, sin_coords, cos_coords, el_coords):
                 az_bins = grid.shape[0]
                 az_min, az_max = location_ranges['azimuth']
+                coord_dtype = sin_coords.dtype
 
                 # TF equivalent of linspace(..., endpoint=False)
-                step = (az_max - az_min) / tf.cast(az_bins, tf.float32)
-                grid_angles_deg = tf.linspace(az_min, az_max - step, az_bins)
+                az_min_t = tf.cast(az_min, coord_dtype)
+                az_max_t = tf.cast(az_max, coord_dtype)
+                step = (az_max_t - az_min_t) / tf.cast(az_bins, coord_dtype)
+                grid_angles_deg = tf.linspace(az_min_t, az_max_t - step, az_bins)
 
-                grid_rad = grid_angles_deg * (3.14159265359 / 180.0)
+                grid_rad = grid_angles_deg * tf.cast(3.14159265359 / 180.0, coord_dtype)
                 grid_sin = tf.sin(grid_rad)
                 grid_cos = tf.cos(grid_rad)
 
@@ -1860,7 +2221,10 @@ class HRTFGainLayerSinCos(Layer):
                 safe_total = tf.where(total_dist > 1e-12, total_dist, tf.ones_like(total_dist))
                 weights = tf.where(total_dist > 1e-12, second_dist / safe_total, tf.ones_like(total_dist))
 
-                el_indices = tf.cast(tf.clip_by_value(el_coords, 0, tf.cast(grid.shape[1] - 1, tf.float32)), tf.int32)
+                el_indices = tf.cast(
+                    tf.clip_by_value(el_coords, 0, tf.cast(grid.shape[1] - 1, coord_dtype)),
+                    tf.int32,
+                )
 
                 idx1 = tf.stack([closest_idx, el_indices], axis=1)
                 idx2 = tf.stack([second_idx, el_indices], axis=1)
@@ -1872,6 +2236,133 @@ class HRTFGainLayerSinCos(Layer):
                 return val1 * w + val2 * (1.0 - w)
 
         return HRTFGainLayerSinCosTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build torch equivalent for sin/cos HRTF interpolation."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        values = {
+            'hrtf_gains': np.asarray(self.parameters['hrtf_gains'].values, dtype=np.float32),
+        }
+        frozen = {
+            'hrtf_gains': self.parameters['hrtf_gains'].is_frozen,
+        }
+        location_ranges = dict(self.location_ranges)
+        num_sources = int(self.num_sources)
+
+        class HRTFGainLayerSinCosTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                self.hrtf_gains = torch.nn.Parameter(
+                    torch.tensor(values['hrtf_gains'], dtype=dtype, device=device),
+                    requires_grad=not frozen['hrtf_gains'],
+                )
+
+            def _circular_bilinear_interpolation(self, grid, sin_coords, cos_coords, el_coords):
+                # grid: (az_bins, el_bins, freq_bins)
+                az_bins = int(grid.shape[0])
+                el_bins = int(grid.shape[1])
+
+                az_min, az_max = location_ranges['azimuth']
+                step = (az_max - az_min) / float(az_bins)
+                grid_angles_deg = torch.linspace(
+                    az_min,
+                    az_max - step,
+                    az_bins,
+                    dtype=sin_coords.dtype,
+                    device=sin_coords.device,
+                )
+                grid_angles_rad = grid_angles_deg * (np.pi / 180.0)
+                grid_sin = torch.sin(grid_angles_rad)
+                grid_cos = torch.cos(grid_angles_rad)
+
+                distances = (
+                    (grid_sin.unsqueeze(0) - sin_coords.unsqueeze(1)) ** 2
+                    + (grid_cos.unsqueeze(0) - cos_coords.unsqueeze(1)) ** 2
+                )
+                closest_idx = torch.argmin(distances, dim=1)
+                next_idx = (closest_idx + 1) % az_bins
+                prev_idx = (closest_idx - 1) % az_bins
+
+                rows = torch.arange(distances.shape[0], device=distances.device)
+                dist_next = distances[rows, next_idx]
+                dist_prev = distances[rows, prev_idx]
+                use_next = dist_next < dist_prev
+
+                second_idx = torch.where(use_next, next_idx, prev_idx)
+                dist_second = torch.where(use_next, dist_next, dist_prev)
+                dist_closest = distances[rows, closest_idx]
+
+                total_dist = dist_closest + dist_second
+                weights = torch.where(
+                    total_dist > 1e-12,
+                    dist_second / torch.clamp(total_dist, min=1e-12),
+                    torch.ones_like(total_dist),
+                )
+
+                el_idx = torch.clamp(el_coords, 0, el_bins - 1).long()
+                val1 = grid[closest_idx, el_idx]
+                val2 = grid[second_idx, el_idx]
+
+                w = weights.unsqueeze(1)
+                return val1 * w + val2 * (1.0 - w)
+
+            def _circular_bilinear_interpolation_binaural(self, grid, sin_coords, cos_coords, el_coords):
+                left = self._circular_bilinear_interpolation(grid[..., 0], sin_coords, cos_coords, el_coords)
+                right = self._circular_bilinear_interpolation(grid[..., 1], sin_coords, cos_coords, el_coords)
+                return torch.stack([left, right], dim=-1)
+
+            def forward(self, dlc):
+                squeeze_batch = False
+                if dlc.ndim == 2:
+                    dlc = dlc.unsqueeze(0)
+                    squeeze_batch = True
+                if dlc.ndim != 3:
+                    raise ValueError(
+                        "HRTFGainLayerSinCosTorch expects (time, channels) or "
+                        "(samples, time, channels) input."
+                    )
+
+                batch_size, time_steps = dlc.shape[:2]
+                freq_bins = int(self.hrtf_gains.shape[2])
+                ears = int(self.hrtf_gains.shape[3])
+
+                sin1, cos1 = dlc[..., 1], dlc[..., 2]
+                sin2, cos2 = dlc[..., 4], dlc[..., 5]
+
+                source_data = torch.stack(
+                    [
+                        torch.stack([sin1, cos1], dim=-1),
+                        torch.stack([sin2, cos2], dim=-1),
+                    ],
+                    dim=1,
+                )  # (batch, 2, time, 2)
+
+                sin_flat = source_data[..., 0].reshape(-1)
+                cos_flat = source_data[..., 1].reshape(-1)
+                el_flat = torch.zeros_like(sin_flat)
+
+                interpolated = self._circular_bilinear_interpolation_binaural(
+                    self.hrtf_gains,
+                    sin_flat,
+                    cos_flat,
+                    el_flat,
+                )
+
+                gains = interpolated.reshape(batch_size, num_sources, time_steps, freq_bins, ears)
+                output = gains.permute(0, 2, 1, 3, 4)  # (batch, time, sources, freq, ears)
+                output = output.permute(0, 1, 2, 4, 3).reshape(batch_size, time_steps, -1)
+
+                if squeeze_batch:
+                    output = output[0]
+                return output
+
+        return HRTFGainLayerSinCosTorch()
 
 
 # Backwards-compatible alias for saved models
@@ -2065,9 +2556,13 @@ class HRTFGainLayerMLP(Layer):
 
             def call(self, inputs):
                 dlc = inputs
-                if len(dlc.shape) == 3:
-                    dlc = dlc[0]
+                if len(dlc.shape) == 2:
                     dlc = tf.expand_dims(dlc, 0)
+                elif len(dlc.shape) != 3:
+                    raise ValueError(
+                        "HRTFGainLayerMLPTF expects input rank 2 or 3 "
+                        "(time, features) or (batch, time, features)."
+                    )
 
                 batch_size, time_steps = tf.shape(dlc)[0], tf.shape(dlc)[1]
 
@@ -2108,6 +2603,95 @@ class HRTFGainLayerMLP(Layer):
                 return final_output
 
         return HRTFGainLayerMLPTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build torch equivalent of the MLP HRTF gain layer."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        values = {
+            name: np.asarray(self.parameters[name].values, dtype=np.float32)
+            for name in self.parameters.keys()
+        }
+        frozen = {
+            name: self.parameters[name].is_frozen
+            for name in self.parameters.keys()
+        }
+        freq_bins, ears = self.shape
+        num_layers = len(self.hidden_units) + 1
+
+        class HRTFGainLayerMLPTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                for i in range(num_layers):
+                    w_name = f'w{i+1}'
+                    b_name = f'b{i+1}'
+                    setattr(
+                        self,
+                        w_name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[w_name], dtype=dtype, device=device),
+                            requires_grad=not frozen[w_name],
+                        ),
+                    )
+                    setattr(
+                        self,
+                        b_name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[b_name], dtype=dtype, device=device),
+                            requires_grad=not frozen[b_name],
+                        ),
+                    )
+
+            def _process_source(self, source_input):
+                h = source_input
+                for i in range(num_layers):
+                    w = getattr(self, f'w{i+1}')
+                    b = getattr(self, f'b{i+1}')
+                    h = torch.matmul(h, w) + b
+                    if i < (num_layers - 1):
+                        h = torch.tanh(h)
+                return h
+
+            def forward(self, dlc):
+                squeeze_batch = False
+                if dlc.ndim == 2:
+                    dlc = dlc.unsqueeze(0)
+                    squeeze_batch = True
+                if dlc.ndim != 3:
+                    raise ValueError(
+                        "HRTFGainLayerMLPTorch expects (time, channels) or "
+                        "(samples, time, channels) input."
+                    )
+
+                batch_size, time_steps = dlc.shape[:2]
+                sin1, cos1 = dlc[..., 1], dlc[..., 2]
+                sin2, cos2 = dlc[..., 4], dlc[..., 5]
+
+                source1_input = torch.stack(
+                    [sin1.reshape(-1), cos1.reshape(-1)],
+                    dim=1,
+                )
+                source2_input = torch.stack(
+                    [sin2.reshape(-1), cos2.reshape(-1)],
+                    dim=1,
+                )
+
+                gains1 = self._process_source(source1_input)
+                gains2 = self._process_source(source2_input)
+
+                flattened = torch.cat([gains1, gains2], dim=1)
+                output = flattened.reshape(batch_size, time_steps, freq_bins * ears * 2)
+
+                if squeeze_batch:
+                    output = output[0]
+                return output
+
+        return HRTFGainLayerMLPTorch()
 
 
 class HRTFGainLayerMLPReg(Layer):
@@ -2378,9 +2962,13 @@ class HRTFGainLayerMLPReg(Layer):
 
             def call(self, inputs):
                 dlc = inputs
-                if len(dlc.shape) == 3:
-                    dlc = dlc[0]
+                if len(dlc.shape) == 2:
                     dlc = tf.expand_dims(dlc, 0)
+                elif len(dlc.shape) != 3:
+                    raise ValueError(
+                        "HRTFGainLayerMLPRegTF expects input rank 2 or 3 "
+                        "(time, features) or (batch, time, features)."
+                    )
 
                 batch_size, time_steps = tf.shape(dlc)[0], tf.shape(dlc)[1]
 
@@ -2538,6 +3126,95 @@ class HRTFGainLayerMLPReg(Layer):
 
         return HRTFGainLayerMLPRegTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build torch equivalent of the regularized HRTF MLP forward path."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        values = {
+            name: np.asarray(self.parameters[name].values, dtype=np.float32)
+            for name in self.parameters.keys()
+        }
+        frozen = {
+            name: self.parameters[name].is_frozen
+            for name in self.parameters.keys()
+        }
+        freq_bins, ears = self.shape
+        num_layers = len(self.hidden_units) + 1
+
+        class HRTFGainLayerMLPRegTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                for i in range(num_layers):
+                    w_name = f'w{i+1}'
+                    b_name = f'b{i+1}'
+                    setattr(
+                        self,
+                        w_name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[w_name], dtype=dtype, device=device),
+                            requires_grad=not frozen[w_name],
+                        ),
+                    )
+                    setattr(
+                        self,
+                        b_name,
+                        torch.nn.Parameter(
+                            torch.tensor(values[b_name], dtype=dtype, device=device),
+                            requires_grad=not frozen[b_name],
+                        ),
+                    )
+
+            def _process_source(self, source_input):
+                h = source_input
+                for i in range(num_layers):
+                    w = getattr(self, f'w{i+1}')
+                    b = getattr(self, f'b{i+1}')
+                    h = torch.matmul(h, w) + b
+                    if i < (num_layers - 1):
+                        h = torch.tanh(h)
+                return h
+
+            def forward(self, dlc):
+                squeeze_batch = False
+                if dlc.ndim == 2:
+                    dlc = dlc.unsqueeze(0)
+                    squeeze_batch = True
+                if dlc.ndim != 3:
+                    raise ValueError(
+                        "HRTFGainLayerMLPRegTorch expects (time, channels) or "
+                        "(samples, time, channels) input."
+                    )
+
+                batch_size, time_steps = dlc.shape[:2]
+                sin1, cos1 = dlc[..., 1], dlc[..., 2]
+                sin2, cos2 = dlc[..., 4], dlc[..., 5]
+
+                source1_input = torch.stack(
+                    [sin1.reshape(-1), cos1.reshape(-1)],
+                    dim=1,
+                )
+                source2_input = torch.stack(
+                    [sin2.reshape(-1), cos2.reshape(-1)],
+                    dim=1,
+                )
+
+                gains1 = self._process_source(source1_input)
+                gains2 = self._process_source(source2_input)
+
+                flattened = torch.cat([gains1, gains2], dim=1)
+                output = flattened.reshape(batch_size, time_steps, freq_bins * ears * 2)
+
+                if squeeze_batch:
+                    output = output[0]
+                return output
+
+        return HRTFGainLayerMLPRegTorch()
+
 
 class DistanceAttenuationLayer(Layer):
     """Calculate distance attenuation from location coordinates.
@@ -2634,9 +3311,13 @@ class DistanceAttenuationLayer(Layer):
         class DistanceAttenuationLayerTF(NemsKerasLayer):
             def call(self, inputs):
                 dlc = inputs
-                if len(dlc.shape) == 3:
-                    dlc = dlc[0]
+                if len(dlc.shape) == 2:
                     dlc = tf.expand_dims(dlc, 0)
+                elif len(dlc.shape) != 3:
+                    raise ValueError(
+                        "DistanceAttenuationLayerTF expects input rank 2 or 3 "
+                        "(time, features) or (batch, time, features)."
+                    )
 
                 batch_size, time_steps = tf.shape(dlc)[0], tf.shape(dlc)[1]
 
@@ -2656,3 +3337,36 @@ class DistanceAttenuationLayer(Layer):
                 return distance_gains
 
         return DistanceAttenuationLayerTF(self, **kwargs)
+
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Build torch equivalent of distance attenuation layer."""
+        del device, dtype
+        import torch
+
+        dist_atten = float(self.dist_atten)
+
+        class DistanceAttenuationLayerTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def forward(self, dlc):
+                squeeze_batch = False
+                if dlc.ndim == 2:
+                    dlc = dlc.unsqueeze(0)
+                    squeeze_batch = True
+                if dlc.ndim != 3:
+                    raise ValueError(
+                        "DistanceAttenuationLayerTorch expects (time, channels) or "
+                        "(samples, time, channels) input."
+                    )
+
+                dist1 = dlc[..., 0]
+                dist2 = dlc[..., 3]
+                distances = torch.stack([dist1, dist2], dim=2)
+                distance_gain_db = -(distances - 1.0) * dist_atten
+                distance_gains = torch.stack([distance_gain_db, distance_gain_db], dim=3)
+
+                if squeeze_batch:
+                    distance_gains = distance_gains[0]
+                return distance_gains
+
+        return DistanceAttenuationLayerTorch()

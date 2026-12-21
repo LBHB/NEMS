@@ -1,5 +1,6 @@
 import pytest
 import numpy as np
+import importlib
 
 from nems.layers.weight_channels import (
     WeightChannels, WeightChannelsGaussian, WeightChannelsMulti,
@@ -66,6 +67,34 @@ class TestEvaluate:
         wcg = WeightChannelsGaussian(shape=(spectral, 5))
         out = wcg.evaluate(spectrogram)
         assert out.shape == (time, 5)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_weight_channels_gaussian_torch_matches_numpy(spectrogram):
+    import torch
+
+    x = spectrogram.astype(np.float32)
+    layer = WeightChannelsGaussian(shape=(x.shape[-1], 3))
+    torch_layer = layer.as_torch_layer(device='cpu', dtype=torch.float32)
+
+    expected = layer.evaluate(x)
+    actual = torch_layer(torch.tensor(x, dtype=torch.float32)).detach().cpu().numpy()
+
+    np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.skipif(importlib.util.find_spec('torch') is None, reason="PyTorch not installed")
+def test_weight_gaussian_expand_torch_matches_numpy(spectrogram):
+    import torch
+
+    x = spectrogram[:, :2].astype(np.float32)
+    layer = WeightGaussianExpand(shape=(x.shape[-1], 6))
+    torch_layer = layer.as_torch_layer(device='cpu', dtype=torch.float32)
+
+    expected = layer.evaluate(x)
+    actual = torch_layer(torch.tensor(x, dtype=torch.float32)).detach().cpu().numpy()
+
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)
 
 """
 import matplotlib.pyplot as plt

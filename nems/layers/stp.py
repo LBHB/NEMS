@@ -399,6 +399,165 @@ class ShortTermPlasticity(Layer):
 
         return ShortTermPlasticityTF(self, **kwargs)
 
+    def as_torch_layer(self, device='cpu', dtype=None):
+        """Create a native torch implementation of STP."""
+        import torch
+
+        if dtype is None:
+            dtype = torch.float32
+
+        values = {
+            'u': np.asarray(self.parameters['u'].values, dtype=np.float32),
+            'tau': np.asarray(self.parameters['tau'].values, dtype=np.float32),
+        }
+        frozen = {
+            'u': self.parameters['u'].is_frozen,
+            'tau': self.parameters['tau'].is_frozen,
+        }
+
+        quick_eval = bool(self.quick_eval)
+        crosstalk = bool(self.crosstalk)
+        chunksize = max(1, int(self.chunksize))
+        tau_scale = 100.0
+
+        class ShortTermPlasticityTorch(torch.nn.Module):
+            supports_autograd = True
+
+            def __init__(self):
+                super().__init__()
+                self.u = torch.nn.Parameter(
+                    torch.tensor(values['u'], dtype=dtype, device=device),
+                    requires_grad=not frozen['u'],
+                )
+                self.tau = torch.nn.Parameter(
+                    torch.tensor(values['tau'], dtype=dtype, device=device),
+                    requires_grad=not frozen['tau'],
+                )
+
+            @staticmethod
+            def _cumtrapz(y):
+                y_mid = (y[:-1, :] + y[1:, :]) / 2.0
+                y_mid = torch.cat(
+                    [torch.zeros((1, y.shape[1]), dtype=y.dtype, device=y.device), y_mid],
+                    dim=0,
+                )
+                return torch.cumsum(y_mid, dim=0)
+
+            def _forward_quick(self, input_2d):
+                n_times, n_channels = input_2d.shape
+                tau = self.tau * tau_scale
+                a = 1.0 / tau.unsqueeze(0)
+                x = self.u.unsqueeze(0) * input_2d
+                nonzero = x > 0
+
+                x0 = torch.zeros((1, n_channels), dtype=input_2d.dtype, device=input_2d.device)
+                imu0 = torch.zeros((1, n_channels), dtype=input_2d.dtype, device=input_2d.device)
+
+                chunks = []
+                i = 0
+                while i < (n_times - 1):
+                    j = min(i + chunksize, n_times)
+                    xi = x[i:j, :]
+                    if xi.shape[0] == 0:
+                        break
+                    x1 = xi[:1, :]
+
+                    ix = self._cumtrapz(a + xi) + a + (x0 + x1) / 2.0
+                    mu = torch.exp(ix)
+                    mu1 = mu[:1, :]
+                    imu = self._cumtrapz(mu * xi) + (x0 + mu1 * x1) / 2.0 + imu0
+
+                    stable_mu = torch.clamp(mu, min=1e-12)
+                    dep = 1.0 - (imu / stable_mu)
+                    dep = torch.where(nonzero[i:j, :], dep, torch.zeros_like(dep))
+                    chunks.append(dep)
+
+                    x0 = xi[-1:, :]
+                    imu0 = imu[-1:, :] / torch.clamp(mu[-1:, :], min=1e-12)
+                    i += chunksize
+
+                if len(chunks) == 0:
+                    depression_per_bin = torch.zeros_like(input_2d)
+                else:
+                    depression_per_bin = torch.cat(chunks, dim=0)
+                    if depression_per_bin.shape[0] < n_times:
+                        pad_rows = n_times - depression_per_bin.shape[0]
+                        depression_per_bin = torch.cat(
+                            [
+                                depression_per_bin,
+                                torch.zeros(
+                                    (pad_rows, n_channels),
+                                    dtype=input_2d.dtype,
+                                    device=input_2d.device,
+                                ),
+                            ],
+                            dim=0,
+                        )
+                    elif depression_per_bin.shape[0] > n_times:
+                        depression_per_bin = depression_per_bin[:n_times, :]
+
+                shifted = torch.cat(
+                    [
+                        torch.ones((1, n_channels), dtype=input_2d.dtype, device=input_2d.device),
+                        depression_per_bin[:-1, :],
+                    ],
+                    dim=0,
+                )
+                return input_2d * shifted
+
+            def _forward_iterative(self, input_2d):
+                n_times, n_channels = input_2d.shape
+                tau = self.tau * tau_scale
+                outputs = []
+                for i in range(n_channels):
+                    a = 1.0 / tau[i]
+                    ustim = a + self.u[i] * input_2d[:, i]
+                    td = [torch.ones((), dtype=input_2d.dtype, device=input_2d.device)]
+
+                    depression = bool(self.u[i].detach().cpu().numpy() > 0)
+                    for tt in range(1, n_times):
+                        next_td = td[-1] + (a - td[-1] * ustim[tt - 1])
+                        if depression:
+                            next_td = torch.clamp_min(next_td, 0.0)
+                        else:
+                            next_td = torch.clamp_max(next_td, 5.0)
+                        td.append(next_td)
+
+                    td_tensor = torch.stack(td, dim=0)
+                    outputs.append(input_2d[:, i] * td_tensor)
+
+                return torch.stack(outputs, dim=1)
+
+            def _forward_2d(self, input_2d):
+                if torch.any(input_2d < 0):
+                    raise ValueError(
+                        "STP only supports inputs with all non-negative values. "
+                        "Please normalize inputs to non-negative range."
+                    )
+                if quick_eval:
+                    return self._forward_quick(input_2d)
+                return self._forward_iterative(input_2d)
+
+            def forward(self, inputs):
+                if crosstalk:
+                    raise NotImplementedError(
+                        "Torch STP does not yet support crosstalk=True."
+                    )
+
+                if inputs.ndim == 2:
+                    return self._forward_2d(inputs)
+
+                if inputs.ndim == 3:
+                    outputs = [self._forward_2d(sample) for sample in inputs]
+                    return torch.stack(outputs, dim=0)
+
+                raise ValueError(
+                    "ShortTermPlasticityTorch expects (time, channels) or "
+                    "(samples, time, channels) input."
+                )
+
+        return ShortTermPlasticityTorch()
+
 
 class STP(ShortTermPlasticity):
     pass

@@ -13,13 +13,30 @@ log = logging.getLogger(__name__)
 
 class TensorFlowBackend(Backend):
 
-    def __init__(self, nems_model, data, verbose=1, eval_kwargs=None):
+    def __init__(
+        self,
+        nems_model,
+        data,
+        verbose=1,
+        eval_kwargs=None,
+        prepared_input=None,
+        backend_payload=None,
+        **backend_options
+    ):
         # TODO: Remove this after issues with using float32 in scipy have
         #       been fixed.
         nems_model.set_dtype(np.float32)
-        super().__init__(nems_model, data, verbose=verbose, eval_kwargs=eval_kwargs)
+        super().__init__(
+            nems_model,
+            data,
+            verbose=verbose,
+            eval_kwargs=eval_kwargs,
+            prepared_input=prepared_input,
+            backend_payload=backend_payload,
+            **backend_options,
+        )
 
-    def _build(self, data, eval_kwargs=None):
+    def _build(self, data, eval_kwargs=None, prepared_input=None, backend_payload=None):
         """Build a TensorFlow Keras model that corresponds to a NEMS Model. 
 
         Parameters
@@ -47,14 +64,34 @@ class TensorFlowBackend(Backend):
         #        "numbers shift. Need to fix that before this will work."
         #    )
 
-        data_format = data.data_format
+        del prepared_input
+        source = data
+        payload_inputs = None
+        data_format = getattr(data, 'data_format', None)
+        if backend_payload is not None:
+            source = backend_payload.get('source', source)
+            data_format = backend_payload.get('data_format', data_format)
+            payload_inputs = backend_payload.get('inputs')
+        if data_format is None:
+            data_format = getattr(source, 'data_format', None)
+        if data_format is None:
+            raise ValueError("Could not infer data format for TensorFlow backend build.")
         batch_size = eval_kwargs.get('batch_size', 0)
         if (batch_size == 0) and (data_format != 'tf.data.Dataset'):
-            data = data.prepend_samples()
+            if (
+                (data_format == 'array')
+                and hasattr(source, 'prepend_samples')
+                and (not getattr(source, 'has_samples', False))
+            ):
+                source = source.prepend_samples()
+                payload_inputs = source.inputs
             batch_size = None
 
         if data_format=='array':
-            inputs = data.inputs
+            if payload_inputs is not None:
+                inputs = payload_inputs
+            else:
+                inputs = source.inputs
             # Convert inputs to TensorFlow format
             tf_input_dict = {}
             for k, v in inputs.items():
@@ -65,15 +102,32 @@ class TensorFlowBackend(Backend):
             unused_inputs = list(tf_input_dict.keys())
 
         elif (data_format =='tf.data.Dataset') or (data_format=='tf.keras.utils.Sequence'):
-            itdata = iter(data)
+            itdata = iter(source)
             slice_data = next(itdata)
             if isinstance(slice_data, tuple):
-                slice_data = slice_data[0]
-            not_inputs = ['task_id', 'output']
-            if (sum([ni in slice_data.keys() for ni in not_inputs])>0):
-                inputs = {k:v for (k,v) in slice_data.items() if k not in not_inputs}
+                slice_inputs = slice_data[0]
             else:
-                inputs = slice_data
+                slice_inputs = slice_data
+
+            if isinstance(slice_inputs, dict):
+                not_inputs = ['task_id', 'output']
+                if (sum([ni in slice_inputs.keys() for ni in not_inputs])>0):
+                    inputs = {k: v for (k, v) in slice_inputs.items() if k not in not_inputs}
+                else:
+                    inputs = slice_inputs
+            elif isinstance(slice_inputs, (list, tuple)):
+                input_names = getattr(source, 'input_names', None)
+                if (input_names is not None) and (len(input_names) == len(slice_inputs)):
+                    inputs = {k: v for k, v in zip(input_names, slice_inputs)}
+                else:
+                    inputs = {f'input_{i}': v for i, v in enumerate(slice_inputs)}
+            else:
+                input_names = getattr(source, 'input_names', None)
+                if (input_names is not None) and (len(input_names) == 1):
+                    input_key = input_names[0]
+                else:
+                    input_key = 'input'
+                inputs = {input_key: slice_inputs}
             tf_input_dict = {}
             for k, v in inputs.items():
                 tf_in = Input(shape=v[0].shape, name=k, batch_size=batch_size,
@@ -82,7 +136,10 @@ class TensorFlowBackend(Backend):
             unused_inputs = list(tf_input_dict.keys())
 
         else:
-            inputs = data.inputs
+            if payload_inputs is not None:
+                inputs = payload_inputs
+            else:
+                inputs = source.inputs
             k = list(inputs.keys())[0]
             tf_input_dict = {k: Input(shape=inputs[k][0][0].shape[1:], name=k, batch_size=batch_size,
                                             dtype=self.nems_model.dtype)}
@@ -176,7 +233,8 @@ class TensorFlowBackend(Backend):
 
         return model
 
-    def _fit(self, data, eval_kwargs=None, cost_function='squared_error',
+    def _fit(self, data, eval_kwargs=None, prepared_input=None, backend_payload=None,
+             cost_function='squared_error',
              epochs=1000, learning_rate=0.001, early_stopping_delay=100,
              early_stopping_patience=150, early_stopping_tolerance=5e-4,
              validation_split=0.0, validation_data=None, shuffle=False, verbose=1, grad_clipnorm=1.0):
@@ -226,10 +284,30 @@ class TensorFlowBackend(Backend):
         FitResults
 
         """
+        del prepared_input
+        source = data
+        payload_inputs = None
+        payload_targets = None
+        data_format = getattr(data, 'data_format', None)
+        if backend_payload is not None:
+            source = backend_payload.get('source', source)
+            data_format = backend_payload.get('data_format', data_format)
+            payload_inputs = backend_payload.get('inputs')
+            payload_targets = backend_payload.get('targets')
+        if data_format is None:
+            data_format = getattr(source, 'data_format', None)
+        if data_format is None:
+            raise ValueError("Could not infer data format for TensorFlow backend fit.")
+
         log.info("Starting tf.backend.fit...")
         batch_size = eval_kwargs.get('batch_size', 0)
-        if (batch_size == 0) and (data.data_format != 'tf.data.Dataset'):
-            data = data.prepend_samples()
+        if (batch_size == 0) and (data_format != 'tf.data.Dataset'):
+            if (data_format == 'array') and hasattr(source, 'prepend_samples'):
+                source = source.prepend_samples()
+                if payload_inputs is None:
+                    payload_inputs = source.inputs
+                if payload_targets is None:
+                    payload_targets = source.targets
             batch_size = None
 
         # Replace cost_function name with function object.
@@ -244,7 +322,8 @@ class TensorFlowBackend(Backend):
         print(f"~~~~~~~~~~~~~~~Using grad_clipnorm={grad_clipnorm}")
         self.model.compile(
             optimizer=keras.optimizers.Adam(learning_rate=learning_rate, clipnorm=grad_clipnorm),
-            loss={final_layer: cost_function}
+            loss={final_layer: cost_function},
+            jit_compile=False  # Disable XLA JIT to avoid libdevice issues on older GPUs
         )
         #, metrics = [pearsonR]
         log.info(f"TF model compiled")
@@ -272,35 +351,54 @@ class TensorFlowBackend(Backend):
         #       Need to tweak this to be able to fit outputs from multiple
         #       layers. _build would need to establish a mapping I guess, since
         #       it has the information about which layer generates which output.
-        if data.data_format != 'tf.data.Dataset':
-            inputs = data.inputs
+        if data_format not in ('tf.data.Dataset', 'tf.keras.utils.Sequence'):
+            if payload_inputs is not None:
+                inputs = payload_inputs
+            else:
+                inputs = source.inputs
 
-        if data.data_format == 'array':
-            if len(data.targets) > 1:
+        if data_format == 'array':
+            if payload_targets is not None:
+                targets = payload_targets
+            else:
+                targets = source.targets
+            if len(targets) > 1:
                 raise NotImplementedError("Only one target supported currently.")
-            elif len(list(data.targets.values())) == 0:
+            elif len(list(targets.values())) == 0:
                 target = None
             else:
-                target = list(data.targets.values())[0]
+                target = list(targets.values())[0]
 
-            initial_error = self.model.evaluate(inputs, target, batch_size=batch_size, return_dict=False, verbose=False)
+            tensor_dtype = tf.as_dtype(self.nems_model.dtype)
+            tf_inputs = {
+                k: tf.convert_to_tensor(v, dtype=tensor_dtype)
+                for k, v in inputs.items()
+            }
+            tf_target = None if target is None else tf.convert_to_tensor(
+                target, dtype=tensor_dtype
+            )
+
+            initial_error = self.model.evaluate(
+                tf_inputs, tf_target, batch_size=batch_size,
+                return_dict=False, verbose=False
+            )
             if type(initial_error) is float:
                 initial_error = np.array([initial_error])
             log.info(f"Init loss: {initial_error[0]:.3f}, tol: {early_stopping_tolerance}, batch_size: {batch_size}, shuffle: {shuffle}")
 
-            history = self.model.fit(inputs, {final_layer: target}, epochs=epochs, verbose=0,
+            history = self.model.fit(tf_inputs, {final_layer: tf_target}, epochs=epochs, verbose=0,
                 validation_split=validation_split, callbacks=callbacks,
                 validation_data=validation_data, batch_size=batch_size, shuffle=shuffle)
 
-        elif (data.data_format == 'tf.data.Dataset') or (data.data_format == 'tf.keras.utils.Sequence'):
+        elif (data_format == 'tf.data.Dataset') or (data_format == 'tf.keras.utils.Sequence'):
 
-            initial_error = self.model.evaluate(data, batch_size=batch_size, return_dict=False, verbose=False)
+            initial_error = self.model.evaluate(source, batch_size=batch_size, return_dict=False, verbose=False)
             if type(initial_error) is float:
                 initial_error = np.array([initial_error])
             log.info(f"Init loss: {initial_error[0]:.3f}, tol: {early_stopping_tolerance}, batch_size: {batch_size}, shuffle: {shuffle}")
 
             history = self.model.fit(
-                data, epochs=epochs, verbose=0,
+                source, epochs=epochs, verbose=0,
                 validation_split=validation_split, callbacks=callbacks,
                 validation_data=validation_data, batch_size=batch_size, shuffle=shuffle)
         else:
@@ -371,7 +469,7 @@ class TensorFlowBackend(Backend):
 
         return nems_fit_results
 
-    def predict(self, input, batch_size=0, **eval_kwargs):
+    def predict(self, input, batch_size=0, raw_output=False, **eval_kwargs):
         """Get output of `TensorFlowBackend.model` given `input`.
         
         Parameters
@@ -387,17 +485,110 @@ class TensorFlowBackend(Backend):
             Output of the associated Keras model.
 
         """
-        if batch_size == 0:
-            # Prepend samples
-            if isinstance(input, (np.ndarray)):
-                input = input[np.newaxis, ...]
-                batch_size = None
-            elif isinstance(input, list) and isinstance(input[0], np.ndarray):
-                input = [x[np.newaxis, ...] for x in input]
-                batch_size = None
+        adapter_prebatched = bool(eval_kwargs.pop('_adapter_prebatched', False))
+        del eval_kwargs
+        prepared_input = input
+        added_sample_axis = False
 
-        # TODO: Any kwargs needed here?
-        return self.model.predict(input, batch_size=batch_size)
+        if (batch_size == 0) and adapter_prebatched:
+            # InputAdapter already normalized legacy (T, F) payloads to
+            # singleton-batch form; use Keras default batch sizing.
+            batch_size = None
+        elif batch_size == 0:
+            # Prepend singleton sample axis for legacy (time, channel) arrays.
+            if isinstance(prepared_input, np.ndarray) and (prepared_input.ndim == 2):
+                prepared_input = prepared_input[np.newaxis, ...]
+                batch_size = None
+                added_sample_axis = True
+            elif (
+                isinstance(prepared_input, list)
+                and prepared_input
+                and all(isinstance(x, np.ndarray) for x in prepared_input)
+            ):
+                prep = []
+                for x in prepared_input:
+                    if x.ndim == 2:
+                        prep.append(x[np.newaxis, ...])
+                        added_sample_axis = True
+                    else:
+                        prep.append(x)
+                prepared_input = prep
+                if added_sample_axis:
+                    batch_size = None
+            elif isinstance(prepared_input, dict):
+                prep = {}
+                for k, v in prepared_input.items():
+                    if isinstance(v, np.ndarray) and (v.ndim == 2):
+                        prep[k] = v[np.newaxis, ...]
+                        added_sample_axis = True
+                    else:
+                        prep[k] = v
+                prepared_input = prep
+                if added_sample_axis:
+                    batch_size = None
+
+        prediction = self.model.predict(prepared_input, batch_size=batch_size, verbose=0)
+
+        final_layer_name = self.nems_model.layers[-1].name
+        output_names = list(getattr(self.model, 'output_names', []))
+
+        def _maybe_squeeze(array):
+            if (
+                added_sample_axis
+                and isinstance(array, np.ndarray)
+                and (array.ndim > 0)
+                and (array.shape[0] == 1)
+            ):
+                return array[0]
+            return array
+
+        if raw_output:
+            if isinstance(prediction, dict):
+                raw_dict = {k: _maybe_squeeze(v) for k, v in prediction.items()}
+            elif isinstance(prediction, (list, tuple)):
+                if output_names and (len(output_names) == len(prediction)):
+                    raw_dict = {
+                        k: _maybe_squeeze(v)
+                        for k, v in zip(output_names, prediction)
+                    }
+                else:
+                    raw_dict = {
+                        f'output_{i}': _maybe_squeeze(v)
+                        for i, v in enumerate(prediction)
+                    }
+            else:
+                output_name = self.nems_model.output_name or 'output'
+                raw_dict = {output_name: _maybe_squeeze(prediction)}
+
+            output_name = self.nems_model.output_name or 'output'
+            if output_name not in raw_dict:
+                if final_layer_name in raw_dict:
+                    raw_dict[output_name] = raw_dict[final_layer_name]
+                elif output_names and (output_names[-1] in raw_dict):
+                    raw_dict[output_name] = raw_dict[output_names[-1]]
+                elif len(raw_dict) > 0:
+                    raw_dict[output_name] = next(iter(raw_dict.values()))
+
+            return raw_dict
+
+        if isinstance(prediction, dict):
+            if final_layer_name in prediction:
+                prediction = prediction[final_layer_name]
+            elif len(prediction) == 1:
+                prediction = next(iter(prediction.values()))
+            elif output_names and (output_names[-1] in prediction):
+                prediction = prediction[output_names[-1]]
+        elif isinstance(prediction, (list, tuple)):
+            if len(prediction) == 1:
+                prediction = prediction[0]
+            elif final_layer_name in output_names:
+                prediction = prediction[output_names.index(final_layer_name)]
+            else:
+                prediction = prediction[-1]
+
+        prediction = _maybe_squeeze(prediction)
+
+        return prediction
 
     def initialize_model(self, cost_function='squared_error', eval_kwargs=None):
         log.info("Starting tf.backend.fit...")
