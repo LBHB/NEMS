@@ -172,6 +172,9 @@ def targz_uri(uri):
 
 # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: cache files over nems_baphy: connect timeout for HTTP calls, atomic local writes | date: 2026-11-20]
 HTTP_TIMEOUT = (10, None)   # (connect, read) seconds: fail fast on a dead tunnel, no cap on transfer time
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: urllib3 uses the connect timeout as the socket timeout while sending the request body (the read timeout applies only after it), so a >10 s stall mid-upload aborted 600 MB modelspec PUTs (tQueue 2668516). Uploads get a long send timeout | date: 2026-12-21]
+HTTP_PUT_TIMEOUT = (600, None)   # (connect + body send, read) seconds for PUT
+# [AGENT EDIT END]
 
 
 def _atomic_write(filepath, payload, mode='wb'):
@@ -234,7 +237,7 @@ def save_resource(uri, data=None, json=None):
             s = jsonlib.dumps(json, cls=NumpyEncoder)
             js = jsonlib.loads(s)
             try:
-                r = requests.put(uri, json=js, timeout=HTTP_TIMEOUT)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: connect timeout | date: 2026-11-20]
+                r = requests.put(uri, json=js, timeout=HTTP_PUT_TIMEOUT)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: connect timeout (2026-11-20); long body-send timeout for uploads | date: 2026-12-21]
                 if r.status_code != 200:
                     err = 'HTTP PUT failed. Got {}: {}'.format(r.status_code,
                                                                r.text)
@@ -254,7 +257,7 @@ def save_resource(uri, data=None, json=None):
     elif data is not None:
         if http_uri(uri):
             try:
-                r = requests.put(uri, data=data, timeout=HTTP_TIMEOUT)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: connect timeout | date: 2026-11-20]
+                r = requests.put(uri, data=data, timeout=HTTP_PUT_TIMEOUT)  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: connect timeout (2026-11-20); long body-send timeout for uploads | date: 2026-12-21]
                 if r.status_code != 200:
                     err = 'HTTP PUT failed. Got {}: {}'.format(r.status_code,
                                                                r.text)
