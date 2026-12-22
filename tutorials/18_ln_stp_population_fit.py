@@ -70,6 +70,10 @@ EXAMPLE_UNITS = None
 FS = 100
 FIGDIR = os.environ.get('NEMS_TUTORIAL_FIGDIR')  # if set, save figures there instead of showing them
 
+BACKEND = 'tf'   # 'tf'
+FIGDIR = f"/home/svd/projects/backends/{BACKEND}"
+os.makedirs(FIGDIR, exist_ok=True)
+
 ########################################################
 # Data
 # est: 49500 bins of stimuli presented once; val (test): 1650 bins of
@@ -145,16 +149,16 @@ def fit_lbhb(model, X, Y, rand_count=RAND_COUNT, seed=SEED):
     for i, m in enumerate(inits):
         print(f'{model.name}: stage A, init {i + 1}/{rand_count}')
         m.layers[-1].skip_nonlinearity()
-        m = m.fit(X, Y, backend='tf', fitter_options=STAGE_A, batch_size=None, verbose=0)
+        m = m.fit(X, Y, backend=BACKEND, fitter_options=STAGE_A, batch_size=None, verbose=0)
         m.layers[-1].unskip_nonlinearity()
         m = init_dexp(m, Y)
-        m = m.fit(X, Y, backend='tf', fitter_options=STAGE_A, batch_size=None, verbose=0)
+        m = m.fit(X, Y, backend=BACKEND, fitter_options=STAGE_A, batch_size=None, verbose=0)
         fits.append(m)
         E.append(m.results.final_error)
     E = np.nan_to_num(np.array(E, dtype=float), nan=np.inf)
     best = fits[int(np.argmin(E))]
     print(f'{model.name}: stage A errors {np.round(E, 4)}, best init {np.argmin(E) + 1}; stage B')
-    return best.fit(X, Y, backend='tf', fitter_options=STAGE_B, batch_size=None, verbose=0)
+    return best.fit(X, Y, backend=BACKEND, fitter_options=STAGE_B, batch_size=None, verbose=0)
 
 
 ln = Model.from_keywords(LN_KW); ln.name = 'LN'

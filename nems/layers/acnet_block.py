@@ -154,4 +154,20 @@ class ResAdd(Layer):
                 return self.gamma[0] * res_scale * main + shortcut_out
 
         return ResAddTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        res_scale = self.res_scale
+
+        class ResAddTorch(NemsTorchLayer):
+            def forward(self, main, skip):
+                return (self.gamma[0] * res_scale * main
+                        + torch.matmul(skip, self.shortcut) + self.shortcut_bias)
+
+        return ResAddTorch(self, **kwargs)
+    # [AGENT EDIT END]
 # [AGENT EDIT END]

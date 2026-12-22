@@ -101,6 +101,12 @@ class Layer:
             during fitting. 'l2<p>' is currently the only one supported (and only
             for TF), where the hyperparameter is set to 10**(-p). If only 'l2' is
             specifified, p=3 -> l2(0.001)
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: document l2n/l1n | date: 2026-12-21]
+            'l2n:<p>', 'l1n:<p>', 'l1l2n:<p1>:<p2>' : same, but each weight's penalty
+            is divided by its number of output channels (last axis), so a readout's
+            regularization doesn't grow with the number of fitted units.
+            Old l2:p with R units matches l2n:(p - log10(R)), eg l2:3 at R=600 ~ l2n:0d22.
+            # [AGENT EDIT END]
 
         Warnings
         --------
@@ -633,6 +639,32 @@ class Layer:
     def as_tf(self):
         """Alias for `as_tensorflow_layer`. This should not be overwritten."""
         return self.as_tensorflow_layer()
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Build an equivalent PyTorch layer.
+
+        Builds a subclass of NemsTorchLayer and returns an instance from:
+        `SubClass(self, **kwargs)`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Keyword arguments for `NemsTorchLayer`.
+
+        Returns
+        -------
+        nems.backends.torch.NemsTorchLayer
+
+        Notes
+        -----
+        As for `as_tensorflow_layer`, import torch inside this method.
+
+        """
+        raise NotImplementedError(
+            f'{self.__class__} has not defined a PyTorch implementation.'
+            )
+    # [AGENT EDIT END]
 
     def get_parameter_values(self, *parameter_keys, as_dict=False):
         """Get all parameter values, formatted as a list or dict of arrays.
