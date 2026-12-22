@@ -634,6 +634,32 @@ class Layer:
         """Alias for `as_tensorflow_layer`. This should not be overwritten."""
         return self.as_tensorflow_layer()
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Build an equivalent PyTorch layer.
+
+        Builds a subclass of NemsTorchLayer and returns an instance from:
+        `SubClass(self, **kwargs)`.
+
+        Parameters
+        ----------
+        kwargs : dict
+            Keyword arguments for `NemsTorchLayer`.
+
+        Returns
+        -------
+        nems.backends.torch.NemsTorchLayer
+
+        Notes
+        -----
+        As for `as_tensorflow_layer`, import torch inside this method.
+
+        """
+        raise NotImplementedError(
+            f'{self.__class__} has not defined a PyTorch implementation.'
+            )
+    # [AGENT EDIT END]
+
     def get_parameter_values(self, *parameter_keys, as_dict=False):
         """Get all parameter values, formatted as a list or dict of arrays.
 

@@ -171,4 +171,27 @@ class PowerCompress(Layer):
                     return c_gain * tf.math.log(1 + c_factor * inputs)
 
         return PowerCompressTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        mode = self.mode
+
+        class PowerCompressTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                if mode is None:
+                    return inputs
+                elif mode == 'sqrt':
+                    # Gradient is 0 at x=0 instead of NaN, see TF version.
+                    a = inputs.abs()
+                    nonzero = a > 0
+                    root = torch.where(nonzero, a, torch.ones_like(a)).sqrt()
+                    return torch.where(nonzero, root, torch.zeros_like(a))
+                return 0.5 * torch.log(1 + 10 * inputs)
+
+        return PowerCompressTorch(self, **kwargs)
+    # [AGENT EDIT END]
 # [AGENT EDIT END]

@@ -40,7 +40,7 @@ This is a refactored version of the archived [NEMS0](https://github.com/LBHB/NEM
 pip install -e .[dev]
 
 # Install with TensorFlow/GPU support
-pip install -e .[dev,tf]
+pip install -e .[dev,tf]     # and/or torch: .[dev,torch]
 
 # Run all tests
 pytest
@@ -72,6 +72,7 @@ All Layer subclasses auto-register in `Layer.subclasses` dict via `__init_subcla
 **`nems.backends`** — Backends translate the NumPy-based Model into an optimization framework:
 - `scipy` (default) — SciPy minimize-based optimization
 - `tf` / `tensorflow` — TensorFlow-based optimization (optional dependency, only imported if used)
+- `torch` / `pytorch` — PyTorch version of the `tf` backend, same `fitter_options` (optional dependency, only imported if used). Layers need `as_torch_layer()`. Don't use `torch.optim` in NEMS: creating an optimizer after TensorFlow was imported can crash python.
 
 Each backend implements `_build()`, `_fit()`, and `predict()`. Selected via `model.fit(..., backend='scipy')` or `model.fit(..., backend='tf')`.
 

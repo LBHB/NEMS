@@ -196,4 +196,28 @@ class BatchNorm1d(Layer):
                 return self.gamma * (inputs - mean) / tf.sqrt(var + eps) + self.beta
 
         return BatchNorm1dTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        momentum, eps = self.momentum, self.eps
+
+        class BatchNorm1dTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                if self.training:
+                    axes = tuple(range(inputs.ndim - 1))
+                    var, mean = torch.var_mean(inputs, dim=axes, unbiased=False)
+                    n = inputs.numel() / inputs.shape[-1]
+                    with torch.no_grad():
+                        self.running_mean.lerp_(mean, momentum)
+                        self.running_var.lerp_(var * n / max(n - 1, 1), momentum)
+                else:
+                    mean, var = self.running_mean, self.running_var
+                return self.gamma * (inputs - mean) / torch.sqrt(var + eps) + self.beta
+
+        return BatchNorm1dTorch(self, **kwargs)
+    # [AGENT EDIT END]
 # [AGENT EDIT END]

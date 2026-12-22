@@ -30,6 +30,8 @@ requires-python = ">=3.9"
 [project.optional-dependencies]
 dev = ["build", "twine", "pytest"]
 tf = ["tensorflow[and-cuda] >= 2.12"]
+# [AGENT EDIT | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+torch = ["torch >= 2.1"]
 
 [project.urls]
 Homepage = "https://github.com/LBHB/NEMS"
