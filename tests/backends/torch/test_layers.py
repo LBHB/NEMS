@@ -88,9 +88,8 @@ CASES = {
     'stategain': (lambda: StateGain(shape=(3, 4)), [(4,), (3,)], True),
     'stategain.bias': (lambda: StateGain(shape=(4, 4)), [(4,), (3,)], True),
     'stategain.broadcast': (lambda: StateGain(shape=(3, 1)), [(4,), (3,)], True),
-    # TF version swaps kappa and offset relative to numpy. For > 1 output, see
-    # test_state_dexp_multiple_outputs.
-    'sdexp': (lambda: StateDexp(shape=(3, 1)), [(1,), (3,)], False),
+    'sdexp': (lambda: StateDexp(shape=(3, 4)), [(4,), (3,)], True),
+    'sdexp.broadcast': (lambda: StateDexp(shape=(3, 1)), [(4,), (3,)], True),
     'statehinge': (lambda: StateHinge(shape=(3, 4)), [(4,), (3,)], True),
     'statehinge.m': (lambda: StateHinge(shape=(3, 4), match_sign=True), [(4,), (3,)], True),
     'hrtfgain': (lambda: HRTFGainLayer(shape=(12, 3, 5, 2)), ['az'], True),
@@ -231,23 +230,6 @@ def test_batchnorm_training_updates_match_numpy():
     np.testing.assert_allclose(module(torch.from_numpy(x[None]))[0].detach().numpy(), expected)
     for k, v in module.weights_to_values().items():
         np.testing.assert_allclose(v, layer.parameters[k].values, rtol=1e-6)
-
-
-def test_state_dexp_multiple_outputs():
-    # Compared to one output at a time instead of `evaluate`, because
-    # numexpr's sum() is incorrect for the non-contiguous `out` used there.
-    rng = np.random.default_rng(0)
-    layer = StateDexp(shape=(3, 4))
-    layer.parameters.sample(inplace=True)
-    x, state = rng.random((T, 4)), rng.random((T, 3))
-    with torch.no_grad():
-        out = layer.as_torch_layer()(torch.from_numpy(x[None]), torch.from_numpy(state[None]))[0]
-    for i in range(4):
-        single = StateDexp(shape=(3, 1))
-        single.set_parameter_values({k: v[:, [i]] for k, v in
-                                     layer.get_parameter_values(as_dict=True).items()},
-                                    ignore_bounds=True)
-        np.testing.assert_allclose(out[:, [i]].numpy(), single.evaluate(x[:, [i]], state))
 
 
 def test_unsupported_layers_raise():

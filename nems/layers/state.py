@@ -292,31 +292,32 @@ class StateDexp(Layer):
         n_inputs = base_g.shape[1]
         state = state[..., :n_states]
 
+        # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: fix StateDexp: kappa/offset were swapped relative to their names, TF and nems0; numexpr sum() is incorrect for non-contiguous `out` | date: 2026-12-21]
         if self.per_channel:
             if input.shape[-1] > 1:
                 raise ValueError(
                     "StateDexp per-channel option only supports 1-channel input."
                 )
             expression = dexp
-            sg = np.empty_like(state)
-            sd = np.empty_like(state)
-
-            for i in range(n_states):
-                s = state[..., i]
-                for parameter_set, array in [(_g, sg), (_d, sd)]:
-                    b, a, o, k = [p[i, [0]] for p in parameter_set]
-                    s_dexp = ne.evaluate(expression, out=array[..., i])
-
+            n_outputs = n_states
         else:
             expression = f"sum({dexp}, 1)"
-            sg = np.empty_like(input)
-            sd = np.empty_like(input)
+            n_outputs = n_inputs
 
-            for i in range(n_inputs):
-                s = state
-                for parameter_set, array in [(_g, sg), (_d, sd)]:
-                    b, a, o, k = [p[:, i] for p in parameter_set]
-                    s_dexp = ne.evaluate(expression, out=array[..., i])
+        dtype = np.result_type(input, state, base_g)
+        sg = np.empty((len(state), n_outputs), dtype=dtype)
+        sd = np.empty((len(state), n_outputs), dtype=dtype)
+        for i in range(n_outputs):
+            for parameter_set, array in [(_g, sg), (_d, sd)]:
+                if self.per_channel:
+                    s = state[:, i]
+                    b, a, k, o = [p[i, 0] for p in parameter_set]
+                else:
+                    s = state
+                    b, a, k, o = [p[:, i] for p in parameter_set]
+                # Don't use the `out` argument here, see above.
+                array[:, i] = ne.evaluate(expression)
+        # [AGENT EDIT END]
 
         return sg * input + sd
 
@@ -387,10 +388,7 @@ class StateDexp(Layer):
         class StateDexpTorch(NemsTorchLayer):
             @staticmethod
             def dexp(state, base, amp, kappa, offset):
-                # NOTE: `evaluate` swaps these two (kappa is the shift, offset is the
-                # log slope), unlike the TF version. Matches `evaluate`, because
-                # that's what generates predictions after fitting.
-                u = -torch.exp(offset) * (state[..., None] - kappa)
+                u = -torch.exp(kappa) * (state[..., None] - offset)
                 return (base + amp * torch.exp(-torch.exp(u.clamp(max=50)))).sum(dim=2)
 
             def forward(self, inputs, state):

@@ -2,7 +2,7 @@ import pytest
 
 import numpy as np
 import tensorflow as tf
-from nems.layers.state import StateGain
+from nems.layers.state import StateDexp, StateGain
 
 
 def test_constructor():
@@ -63,3 +63,23 @@ def test_tf_vs_scipy():
     assert np.std(Y2-yt2) < 1e-8
     assert np.std(Y2-Y3) < 1e-8
     assert np.std(Y2-yt3) < 1e-8
+
+
+# [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: StateDexp fix | date: 2026-12-21]
+@pytest.mark.parametrize('n_outputs,n_inputs,per_channel,dtype', [
+    (4, 4, False, np.float64), (4, 4, False, np.float32), (1, 4, False, np.float64),
+    (1, 1, False, np.float64), (1, 1, True, np.float64)])
+def test_state_dexp(n_outputs, n_inputs, per_channel, dtype):
+    rng = np.random.default_rng(0)
+    x, state = rng.random((50, n_inputs)).astype(dtype), rng.random((50, 3)).astype(dtype)
+    layer = StateDexp(shape=(3, n_outputs), per_channel=per_channel)
+    p = {k: rng.normal(size=(3, n_outputs)) for k in layer.parameters.keys()}
+    layer.set_parameter_values(p, ignore_bounds=True)
+
+    def dexp(which):
+        base, amp, kappa, offset = [p[f'{k}_{which}'] for k in ('base', 'amp', 'kappa', 'offset')]
+        y = base + amp * np.exp(-np.exp(-np.exp(kappa) * (state[..., None] - offset)))
+        return y[..., 0] if per_channel else y.sum(axis=1)
+
+    np.testing.assert_allclose(layer.evaluate(x, state), dexp('g') * x + dexp('d'), rtol=1e-5)
+# [AGENT EDIT END]
