@@ -152,6 +152,27 @@ class StateGain(Layer):
 
         return StateGainTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        class StateGainTorch(NemsTorchLayer):
+            @staticmethod
+            def weighted_sum(state, weights):
+                # First row is a constant term if there's one more than state channels.
+                if weights.shape[0] == state.shape[-1]:
+                    return torch.matmul(state, weights)
+                return weights[:1] + torch.matmul(state, weights[1:])
+
+            def forward(self, inputs, state):
+                return (self.weighted_sum(state, self.gain) * inputs
+                        + self.weighted_sum(state, self.offset))
+
+        return StateGainTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 # Author: SVD, 2022-09-15.
 class StateDexp(Layer):
@@ -271,31 +292,32 @@ class StateDexp(Layer):
         n_inputs = base_g.shape[1]
         state = state[..., :n_states]
 
+        # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: fix StateDexp: kappa/offset were swapped relative to their names, TF and nems0; numexpr sum() is incorrect for non-contiguous `out` | date: 2026-12-21]
         if self.per_channel:
             if input.shape[-1] > 1:
                 raise ValueError(
                     "StateDexp per-channel option only supports 1-channel input."
                 )
             expression = dexp
-            sg = np.empty_like(state)
-            sd = np.empty_like(state)
-
-            for i in range(n_states):
-                s = state[..., i]
-                for parameter_set, array in [(_g, sg), (_d, sd)]:
-                    b, a, o, k = [p[i, [0]] for p in parameter_set]
-                    s_dexp = ne.evaluate(expression, out=array[..., i])
-
+            n_outputs = n_states
         else:
             expression = f"sum({dexp}, 1)"
-            sg = np.empty_like(input)
-            sd = np.empty_like(input)
+            n_outputs = n_inputs
 
-            for i in range(n_inputs):
-                s = state
-                for parameter_set, array in [(_g, sg), (_d, sd)]:
-                    b, a, o, k = [p[:, i] for p in parameter_set]
-                    s_dexp = ne.evaluate(expression, out=array[..., i])
+        dtype = np.result_type(input, state, base_g)
+        sg = np.empty((len(state), n_outputs), dtype=dtype)
+        sd = np.empty((len(state), n_outputs), dtype=dtype)
+        for i in range(n_outputs):
+            for parameter_set, array in [(_g, sg), (_d, sd)]:
+                if self.per_channel:
+                    s = state[:, i]
+                    b, a, k, o = [p[i, 0] for p in parameter_set]
+                else:
+                    s = state
+                    b, a, k, o = [p[:, i] for p in parameter_set]
+                # Don't use the `out` argument here, see above.
+                array[:, i] = ne.evaluate(expression)
+        # [AGENT EDIT END]
 
         return sg * input + sd
 
@@ -351,6 +373,32 @@ class StateDexp(Layer):
                 return state_d + state_g * input
 
         return SDexpTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        n_states = self.shape[0]
+        per_channel = self.per_channel
+        if per_channel:
+            raise NotImplementedError('StateDexp(per_channel=True) has no PyTorch implementation.')
+
+        class StateDexpTorch(NemsTorchLayer):
+            @staticmethod
+            def dexp(state, base, amp, kappa, offset):
+                u = -torch.exp(kappa) * (state[..., None] - offset)
+                return (base + amp * torch.exp(-torch.exp(u.clamp(max=50)))).sum(dim=2)
+
+            def forward(self, inputs, state):
+                state = state[..., :n_states]
+                gain = self.dexp(state, self.base_g, self.amp_g, self.kappa_g, self.offset_g)
+                offset = self.dexp(state, self.base_d, self.amp_d, self.kappa_d, self.offset_d)
+                return gain * inputs + offset
+
+        return StateDexpTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
     
 class StateHinge(Layer):
@@ -538,6 +586,30 @@ class StateHinge(Layer):
                 return g * inp + d
 
         return StateHingeTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        match_sign = self.match_sign
+
+        class StateHingeTorch(NemsTorchLayer):
+            def forward(self, inputs, state):
+                gain2, offset2 = self.gain2, self.offset2
+                if match_sign:
+                    gain2 = gain2.abs() * self.gain1.sign()
+                    offset2 = offset2.abs() * self.offset1.sign()
+                # Only the first column of x0 affects the output, as in `evaluate`.
+                s = state - self.x0[:, 0]
+                above, below = torch.relu(s), -torch.relu(-s)
+                gain = torch.matmul(below, self.gain1) + torch.matmul(above, gain2)
+                offset = torch.matmul(below, self.offset1) + torch.matmul(above, offset2)
+                return gain * inputs + offset
+
+        return StateHingeTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class HRTF(Layer):
@@ -951,6 +1023,38 @@ class HRTFGainLayer(Layer):
             return (c00 * (1 - yd) + c01 * yd) * (1 - xd) + (c10 * (1 - yd) + c11 * yd) * xd
 
         return HRTFGainLayerTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        az_min, az_max = self.location_ranges['azimuth']
+        el_min, el_max = self.location_ranges['elevation']
+
+        def grid_index(x, n):
+            """Neighboring grid points and weight of the upper one."""
+            x = x.clamp(0, n - 1)
+            lower = x.floor()
+            return lower.long(), (lower.long() + 1).clamp(max=n - 1), x - lower
+
+        class HRTFGainLayerTorch(NemsTorchLayer):
+            def forward(self, dlc):
+                # dlc: [dist1, az1, dist2, az2]. Distance isn't used here.
+                grid = self.hrtf_gains
+                az = dlc[..., [1, 3]]  # (batch, time, sources)
+                az0, az1, w_az = grid_index((az - az_min) / (az_max - az_min) * (grid.shape[0] - 1),
+                                            grid.shape[0])
+                el_range = el_max - el_min
+                el = -el_min / el_range * (grid.shape[1] - 1) if el_range > 0 else 0.  # elevation 0
+                el0, el1, w_el = grid_index(torch.full_like(az, el), grid.shape[1])
+                w_az, w_el = w_az[..., None, None], w_el[..., None, None]
+                return ((grid[az0, el0] * (1 - w_el) + grid[az0, el1] * w_el) * (1 - w_az)
+                        + (grid[az1, el0] * (1 - w_el) + grid[az1, el1] * w_el) * w_az)
+
+        return HRTFGainLayerTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 # class HRTFGainLayerSinCos(Layer):
@@ -1725,6 +1829,43 @@ class HRTFGainLayerSinCos(Layer):
 
         return HRTFGainLayerSinCosTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        grid_angles = np.asarray(self.grid_angles, dtype=np.float32)
+
+        class HRTFGainLayerSinCosTorch(NemsTorchLayer):
+            def forward(self, dlc):
+                # dlc: [dist1, sin1, cos1, dist2, sin2, cos2]
+                grid = self.hrtf_gains
+                n = grid.shape[0]
+                angles = torch.as_tensor(grid_angles, device=dlc.device, dtype=dlc.dtype)
+                sin, cos = dlc[..., [1, 4]], dlc[..., [2, 5]]  # (batch, time, sources)
+                distance = ((angles.sin() - sin[..., None]).square()
+                            + (angles.cos() - cos[..., None]).square())
+
+                # Interpolate between closest grid angle and its closest neighbor.
+                closest = distance.argmin(dim=-1, keepdim=True)
+                d0 = distance.gather(-1, closest)
+                d_next = distance.gather(-1, (closest + 1) % n)
+                d_prev = distance.gather(-1, (closest - 1) % n)
+                second = torch.where(d_next < d_prev, (closest + 1) % n, (closest - 1) % n)
+                d1 = torch.minimum(d_next, d_prev)
+                total = d0 + d1
+                ok = total > 1e-12
+                w = torch.where(ok, d1 / torch.where(ok, total, torch.ones_like(total)),
+                                torch.ones_like(total))[..., None]
+
+                gains = grid[:, 0]  # elevation 0 only: (azimuth, freqs, ears)
+                out = gains[closest[..., 0]] * w + gains[second[..., 0]] * (1 - w)
+                return out.transpose(-1, -2).flatten(2)  # (batch, time, sources*ears*freqs)
+
+        return HRTFGainLayerSinCosTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 # Backwards-compatible alias for saved models
 class HRTFGainLayerSinCosFlattened(HRTFGainLayerSinCos):
@@ -1962,6 +2103,29 @@ class HRTFGainLayerMLP(Layer):
                 return final_output
 
         return HRTFGainLayerMLPTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        n_layers = len(self.hidden_units) + 1
+
+        class HRTFGainLayerMLPTorch(NemsTorchLayer):
+            def mlp(self, x):
+                for i in range(1, n_layers + 1):
+                    x = torch.matmul(x, getattr(self, f'w{i}')) + getattr(self, f'b{i}')
+                    if i < n_layers:
+                        x = torch.tanh(x)
+                return x
+
+            def forward(self, dlc):
+                # dlc: [dist1, sin1, cos1, dist2, sin2, cos2]
+                return torch.cat([self.mlp(dlc[..., 1:3]), self.mlp(dlc[..., 4:6])], dim=-1)
+
+        return HRTFGainLayerMLPTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class HRTFGainLayerMLPReg(Layer):
@@ -2425,6 +2589,70 @@ class HRTFGainLayerMLPReg(Layer):
                     self._reg_metrics['hrtf_prior'].update_state(loss_prior_raw)
 
         return HRTFGainLayerMLPRegTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        freq_bins, ears = self.shape
+        reg = self.reg_config
+        az_samples = self.az_samples
+        freq_centers = self.freq_centers
+        generic_hrtf_table = self.generic_hrtf_table
+
+        n_layers = len(self.hidden_units) + 1
+
+        class HRTFGainLayerMLPTorch(NemsTorchLayer):
+            def mlp(self, x):
+                for i in range(1, n_layers + 1):
+                    x = torch.matmul(x, getattr(self, f'w{i}')) + getattr(self, f'b{i}')
+                    if i < n_layers:
+                        x = torch.tanh(x)
+                return x
+
+            def forward(self, dlc):
+                # dlc: [dist1, sin1, cos1, dist2, sin2, cos2]
+                return torch.cat([self.mlp(dlc[..., 1:3]), self.mlp(dlc[..., 4:6])], dim=-1)
+
+            def extra_loss(self):
+                """Penalties on the HRTF sampled at uniform azimuths. See the TF
+                version for the reasons behind each term."""
+                if not any(v > 0 for v in reg.values()):
+                    return None
+                like = dict(dtype=self.w1.dtype, device=self.w1.device)
+                az = torch.linspace(-np.pi, np.pi, az_samples + 1, **like)[:-1]
+                table = self.mlp(torch.stack([az.sin(), az.cos()], dim=1)
+                                 ).reshape(az_samples, freq_bins, ears)
+                loss = 0.
+                if reg['freq_smooth'] > 0:
+                    loss = loss + reg['freq_smooth'] * table.diff(dim=1).square().mean()
+                if reg['az_smooth'] > 0:
+                    loss = loss + reg['az_smooth'] * (table.roll(-1, 0) - table).square().mean()
+                if reg['symmetry'] > 0:
+                    loss = loss + reg['symmetry'] * (table[..., 0] - table[..., 1].flip(0)).square().mean()
+                if reg['ild_lowfreq'] > 0:
+                    if freq_centers is not None and len(freq_centers) == freq_bins:
+                        f = torch.as_tensor(np.asarray(freq_centers), **like)
+                        weight = (f.max() - f) / (f.max() - f.min()).clamp(min=1e-6)
+                    else:
+                        weight = torch.linspace(1., 0., freq_bins, **like)
+                    loss = loss + reg['ild_lowfreq'] * ((table[..., 0] - table[..., 1]) * weight).square().mean()
+                if reg['ild_frontal'] > 0:
+                    idx = torch.stack([az.abs().argmin(), (az - np.pi).abs().argmin(),
+                                       (az + np.pi).abs().argmin()])
+                    loss = loss + reg['ild_frontal'] * (table[idx, :, 0] - table[idx, :, 1]).square().mean()
+                if reg['range'] > 0:
+                    loss = loss + reg['range'] * (torch.relu(-20. - table).square().mean()
+                                                  + torch.relu(table - 5.).square().mean())
+                if reg['hrtf_prior'] > 0 and generic_hrtf_table is not None:
+                    prior = torch.as_tensor(generic_hrtf_table, **like)
+                    loss = loss + reg['hrtf_prior'] * (table - prior).square().mean()
+                return loss
+
+        return HRTFGainLayerMLPTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class HRTFGainLayerFourier(Layer):
@@ -2994,6 +3222,75 @@ class HRTFGainLayerFourier(Layer):
 
         return HRTFGainLayerFourierTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        freq_bins, ears = self.shape
+        order = self.fourier_order
+        reg = self.reg_config
+        lap_norm, dft_norm = self._lap_norm, self._dft_norm
+        prior_coeffs = None
+        if reg['hrtf_prior'] > 0 and self.generic_hrtf_table is not None:
+            prior_coeffs = self._init_coeffs_from_hrtf(self.generic_hrtf_table, order)
+
+        def fourier_basis(sin, cos):
+            """[1, cos, sin, cos(2x), sin(2x), ...], see `_build_fourier_basis`."""
+            basis = [torch.ones_like(sin), cos, sin]
+            cos_prev, sin_prev = torch.ones_like(cos), torch.zeros_like(sin)
+            cos_n, sin_n = cos, sin
+            for _ in range(2, order + 1):
+                cos_n, cos_prev = 2 * cos * cos_n - cos_prev, cos_n
+                sin_n, sin_prev = 2 * cos * sin_n - sin_prev, sin_n
+                basis.extend([cos_n, sin_n])
+            return torch.stack(basis[:2*order + 1], dim=-1)
+
+        class HRTFGainLayerFourierTorch(NemsTorchLayer):
+            def forward(self, dlc):
+                # dlc: [dist1, sin1, cos1, dist2, sin2, cos2]
+                return torch.cat([
+                    torch.matmul(fourier_basis(dlc[..., i], dlc[..., i+1]), self.coeffs)
+                    for i in (1, 4)], dim=-1)
+
+            def extra_loss(self):
+                """Penalties on coefficients, see the TF version for details."""
+                if not any(v > 0 for v in reg.values()):
+                    return None
+                like = dict(dtype=self.coeffs.dtype, device=self.coeffs.device)
+                c = self.coeffs.reshape(-1, freq_bins, ears)
+                loss = 0.
+                if reg['freq_smooth'] > 0:
+                    loss = loss + reg['freq_smooth'] * c.diff(dim=1).square().mean()
+                if reg['symmetry'] > 0 and ears == 2:
+                    sign = torch.ones(len(c), 1, **like)
+                    sign[2::2] = -1  # sine terms flip
+                    loss = loss + reg['symmetry'] * (c[..., 0] - sign * c[..., 1]).square().mean()
+                if prior_coeffs is not None:
+                    prior = torch.as_tensor(prior_coeffs, **like)
+                    loss = loss + reg['hrtf_prior'] * (self.coeffs - prior).square().mean()
+                if reg['laplacian'] > 0 or reg['dft_smooth'] > 0:
+                    n_az = 36
+                    az = torch.linspace(-np.pi, np.pi, n_az + 1, **like)[:-1]
+                    surface = torch.matmul(fourier_basis(az.sin(), az.cos()), self.coeffs
+                                           ).reshape(n_az, freq_bins, ears)
+                if reg['laplacian'] > 0:
+                    d2_az = surface.roll(-1, 0) - 2 * surface + surface.roll(1, 0)
+                    laplacian = d2_az[:, 1:-1] + surface.diff(n=2, dim=1)
+                    loss = loss + reg['laplacian'] * laplacian.square().mean() / lap_norm
+                if reg['dft_smooth'] > 0:
+                    k = torch.arange(n_az, **like)
+                    m = torch.arange(freq_bins, **like)
+                    k, m = torch.minimum(k, n_az - k), torch.minimum(m, freq_bins - m)
+                    weight = (k[:, None].square() + m.square())[..., None]
+                    power = torch.fft.fft2(surface, dim=(0, 1)).abs().square()
+                    loss = loss + reg['dft_smooth'] * (weight * power).mean() / dft_norm
+                return loss
+
+        return HRTFGainLayerFourierTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 class DistanceAttenuationLayer(Layer):
     """Calculate distance attenuation from location coordinates.
@@ -3109,3 +3406,20 @@ class DistanceAttenuationLayer(Layer):
                 return distance_gains
 
         return DistanceAttenuationLayerTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        dist_atten = self.dist_atten
+
+        class DistanceAttenuationLayerTorch(NemsTorchLayer):
+            def forward(self, dlc):
+                # dlc: [dist1, sin1, cos1, dist2, sin2, cos2]
+                gain = -(dlc[..., [0, 3]] - 1.0) * dist_atten
+                return torch.stack([gain, gain], dim=-1)  # same for both ears
+
+        return DistanceAttenuationLayerTorch(self, **kwargs)
+    # [AGENT EDIT END]

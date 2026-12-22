@@ -1,3 +1,5 @@
+import logging  # [AGENT EDIT | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+
 import numpy as np
 from numba import njit
 
@@ -6,6 +8,8 @@ from nems.layers.base import Layer, Phi, Parameter
 from nems.layers.tools import require_shape, pop_shape
 from nems.tools.arrays import one_or_more_negative
 from nems.distributions import Normal, HalfNormal, Uniform
+
+log = logging.getLogger(__name__)  # [AGENT EDIT | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
 
 
 class ShortTermPlasticity(Layer):
@@ -500,6 +504,64 @@ class ShortTermPlasticity(Layer):
                 return ret
 
         return ShortTermPlasticityTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        if self.crosstalk:
+            raise NotImplementedError('STP(..., crosstalk=True) is not supported by the PyTorch backend.')
+        if self.reset_signal is not None:
+            raise NotImplementedError('STP(..., reset_signal) is not supported by the PyTorch backend.')
+        if not self.quick_eval:
+            # Same as TF, which always uses the quick_eval approximation.
+            log.warning('PyTorch STP uses quick_eval=True, predictions may differ from evaluate().')
+        chunksize = int(self.chunksize)
+        pad_onsets = self.pad_onsets
+
+        def cumulative_trapezoid(y):
+            # y: (batch, chunks, bins, ...), integrate over bins.
+            y = torch.cumsum((y[:, :, :-1] + y[:, :, 1:]) / 2, dim=2)
+            return torch.cat([torch.zeros_like(y[:, :, :1]), y], dim=2)
+
+        class ShortTermPlasticityTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                stim = torch.relu(torch.nan_to_num(inputs, nan=0.0))
+                if pad_onsets > 0:
+                    stim = torch.cat([stim[:, :1].expand(-1, pad_onsets, *stim.shape[2:]), stim], dim=1)
+                n_time = stim.shape[1]
+
+                # float64 because exp(ix) can overflow float32.
+                stim = stim.double()
+                x = self.u.double().abs() * stim
+                a = 1 / (self.tau.double().abs() * 100)
+
+                # Split time into chunks: (batch, chunks, bins, ...). Zeros added
+                # at the end only affect the last chunk, after the real data.
+                n_chunks = -(-n_time // chunksize)
+                extra = x.new_zeros(x.shape[0], n_chunks * chunksize - n_time, *x.shape[2:])
+                x = torch.cat([x, extra], dim=1).unflatten(1, (n_chunks, chunksize))
+
+                # Everything except the state carried between chunks (imu0) can be
+                # computed for all chunks at once.
+                first = x[:, :, :1]
+                previous = torch.cat([first[:, :1], x[:, :-1, -1:]], dim=1)
+                ix = cumulative_trapezoid(a + x) + a + (previous + first) / 2
+                mu = torch.exp(ix)
+                imu = cumulative_trapezoid(mu * x) + (previous + mu[:, :, :1] * first) / 2
+                imu0 = [torch.zeros_like(imu[:, 0, 0])]
+                for imu_end, mu_end in zip(imu[:, :-1, -1].unbind(1), mu[:, :-1, -1].unbind(1)):
+                    imu0.append((imu_end + imu0[-1]) / mu_end)
+                imu = imu + torch.stack(imu0, dim=1).unsqueeze(2)
+
+                depression = (1 - imu / mu).clamp(0, 1).flatten(1, 2)[:, :n_time]
+                out = (stim * depression)[:, pad_onsets:]
+                return out.to(inputs.dtype)
+
+        return ShortTermPlasticityTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class STP(ShortTermPlasticity):

@@ -108,6 +108,35 @@ class StaticNonlinearity(Layer):
 
         return StaticNonlinearityTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        return self._make_torch_layer(torch, NemsTorchLayer, None, **kwargs)
+
+
+    def _make_torch_layer(self, torch, NemsTorchLayer, nonlinearity, **kwargs):
+        """Internal for `as_torch_layer`. Applies `nonlinearity(layer, inputs)`,
+        or only the shift if that is None or `skip_nonlinearity` is on. Then
+        normalizes over time, as in `evaluate`."""
+        if self._skip_nonlinearity or nonlinearity is None:
+            def nonlinearity(layer, inputs):
+                return inputs + layer.shift if hasattr(layer, 'shift') else inputs
+        normalize_output = self.normalize_output
+
+        class StaticNonlinearityTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                out = nonlinearity(self, inputs)
+                if normalize_output:
+                    s = out.std(dim=1, keepdim=True, unbiased=False)
+                    out = out / torch.where(s == 0, torch.ones_like(s), s)
+                return out
+
+        return StaticNonlinearityTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 class LevelShift(StaticNonlinearity):
     """Applies a scalar shift to each input channels.
@@ -317,6 +346,20 @@ class DoubleExponential(StaticNonlinearity):
 
             return DoubleExponentialTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        def nonlinearity(layer, x):
+            # Cap avoids NaN gradients from overflow, see `as_tensorflow_layer`.
+            u = torch.clamp(-torch.exp(layer.kappa) * (x + layer.shift), max=50)
+            return layer.base + layer.amplitude * torch.exp(-torch.exp(u))
+
+        return self._make_torch_layer(torch, NemsTorchLayer, nonlinearity, **kwargs)
+    # [AGENT EDIT END]
+
 
 class LogCompress(StaticNonlinearity):
     """Apply logarithmic compression to input(s): log((x + d) / d), where d = 10**shift."""
@@ -392,6 +435,21 @@ class LogCompress(StaticNonlinearity):
                     return tf.math.log((inputs + eb) / eb)
 
             return LogCompressTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        def nonlinearity(layer, x):
+            # Soften shifts beyond +/-2, as in `log_compress`.
+            clipped = layer.shift.clamp(-2, 2)
+            d = 10 ** (clipped + (layer.shift - clipped) / 50)
+            return torch.log((x + d) / d)
+
+        return self._make_torch_layer(torch, NemsTorchLayer, nonlinearity, **kwargs)
+    # [AGENT EDIT END]
 
 
 
@@ -525,6 +583,18 @@ class Sigmoid(StaticNonlinearity):
                     return self.offset + self.gain * rectified
 
         return SigmoidTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        def nonlinearity(layer, x):
+            return layer.offset + layer.gain * torch.sigmoid(x + layer.shift)
+
+        return self._make_torch_layer(torch, NemsTorchLayer, nonlinearity, **kwargs)
+    # [AGENT EDIT END]
 
 
 class RectifiedLinear(StaticNonlinearity):
@@ -665,6 +735,18 @@ class RectifiedLinear(StaticNonlinearity):
 
         return RectifiedLinearTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        def nonlinearity(layer, x):
+            return layer.offset + layer.gain * torch.relu(x + layer.shift)
+
+        return self._make_torch_layer(torch, NemsTorchLayer, nonlinearity, **kwargs)
+    # [AGENT EDIT END]
+
 # Optional alias
 class ReLU(RectifiedLinear):
     pass
@@ -801,6 +883,20 @@ class SoftRelu(StaticNonlinearity):
 
         return SoftReluTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        def nonlinearity(layer, x):
+            # Not F.softplus, which switches to linear for x > 20.
+            x = x + layer.shift
+            return layer.offset + layer.gain * torch.logaddexp(x, torch.zeros_like(x))
+
+        return self._make_torch_layer(torch, NemsTorchLayer, nonlinearity, **kwargs)
+    # [AGENT EDIT END]
+
 
 class Hinge(StaticNonlinearity):
     """
@@ -901,6 +997,19 @@ class Hinge(StaticNonlinearity):
                     return tf.maximum(0.0, inputs+self.shift) + self.alpha/10 * tf.minimum(0.0, inputs+self.shift)
 
         return PReLUTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        def nonlinearity(layer, x):
+            x = x + layer.shift
+            return torch.relu(x) - layer.alpha / 10 * torch.relu(-x)
+
+        return self._make_torch_layer(torch, NemsTorchLayer, nonlinearity, **kwargs)
+    # [AGENT EDIT END]
 
 # Optional alias
 class PReLU(Hinge):
