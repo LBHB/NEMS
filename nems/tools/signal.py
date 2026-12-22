@@ -3405,12 +3405,12 @@ def _merge_epochs(signals):
 
 def _normalize_data(data, normalization='minmax', d=None, g=None, sig=None, mask=None):
 
-    if np.nanmin(data) < 0:
-        fix_sign = True
-        smtx = np.sign(data)
-        data = np.abs(data)
-    else:
-        fix_sign = False
+    # if np.nanmin(data) < 0:
+    #     fix_sign = True
+    #     smtx = np.sign(data)
+    #     data = np.abs(data)
+    # else:
+    fix_sign = False
 
     if (d is not None) and (g is not None):
         data_out = (data - d) / g
