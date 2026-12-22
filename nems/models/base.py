@@ -1128,8 +1128,20 @@ class Model:
         # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: py3.12+ upgrade -- `~` on a bool is deprecated (removed in Python 3.16), and `~in_place | ...` was always truthy (~True == -2, ~False == -1), so the backend was rebuilt on every fit (bug). Fixed to the intended test: reuse the existing backend for in-place fits | date: 2026-10-19]
         backend_class = get_backend(name=backend)
         # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: in-place fits only reuse an existing backend of the requested kind (eg a scipy fit after a tf fit rebuilds); new backend_options still need in_place=False | date: 2026-10-19]
-        if (not in_place) or (new_model.backend is None) or \
-                not isinstance(new_model.backend, backend_class):
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: freeze_layers was accepted but never applied, so FL/prefit freezes were no-ops. Freeze the listed layers' parameters (indices into Model.layers) before the backend is built (tf/torch read Parameter.is_frozen at build time); restored after the fit | date: 2026-12-22]
+        _fit_frozen = []
+        if freeze_layers is not None and len(freeze_layers) > 0:
+            _layers = list(new_model.layers)
+            for i in freeze_layers:
+                layer = _layers[int(i)]
+                keys = [k for k, p in layer.parameters._dict.items() if not p.is_frozen]
+                if keys:
+                    layer.freeze_parameters(*keys)
+                    _fit_frozen.append((int(i), keys))
+            log.info(f'Freezing layers {[int(i) for i in freeze_layers]} for this fit')
+        # [AGENT EDIT END]
+        if (not in_place) or (new_model.backend is None) or bool(_fit_frozen) or \
+                not isinstance(new_model.backend, backend_class):   # [AGENT EDIT 2026-12-22] rebuild when freezing
             # Build backend model.
             backend_obj = backend_class(
                 new_model, data, verbose=verbose, eval_kwargs=eval_kwargs,
@@ -1144,7 +1156,12 @@ class Model:
             data, verbose=verbose, eval_kwargs=eval_kwargs, **fitter_options
             )
         new_model.results = fit_results
-
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: undo the freeze_layers freeze (see above) so the returned model keeps its original frozen state | date: 2026-12-22]
+        if _fit_frozen:
+            _layers = list(new_model.layers)
+            for i, keys in _fit_frozen:
+                _layers[i].unfreeze_parameters(*keys)
+        # [AGENT EDIT END]
 
         if backend != 'scipy' and data.data_format == 'array':
             # test whether model predictions are numerically consistent between the numpy
