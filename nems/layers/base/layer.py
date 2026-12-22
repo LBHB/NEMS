@@ -101,6 +101,12 @@ class Layer:
             during fitting. 'l2<p>' is currently the only one supported (and only
             for TF), where the hyperparameter is set to 10**(-p). If only 'l2' is
             specifified, p=3 -> l2(0.001)
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: document l2n/l1n | date: 2026-12-21]
+            'l2n:<p>', 'l1n:<p>', 'l1l2n:<p1>:<p2>' : same, but each weight's penalty
+            is divided by its number of output channels (last axis), so a readout's
+            regularization doesn't grow with the number of fitted units.
+            Old l2:p with R units matches l2n:(p - log10(R)), eg l2:3 at R=600 ~ l2n:0d22.
+            # [AGENT EDIT END]
 
         Warnings
         --------

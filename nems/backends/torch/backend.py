@@ -19,8 +19,15 @@ def parse_regularizer(reg):
     """Convert Layer.regularizer string to (l1, l2) weights.
 
     'l2:4' -> l2 = 1e-4, 'l1l2:3:4' -> l1 = 1e-3, l2 = 1e-4. Same syntax and
-    defaults as the TF backend.
+    defaults as the TF backend. 'l2n:4' etc. return (l1, l2, True): penalty per
+    output channel (divided by the size of each weight's last axis).
     """
+    # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: l2n/l1n/l1l2n -> (l1, l2, True): penalty divided by output channels (last axis), as in the tf backend | date: 2026-12-21]
+    kind = reg.split(':')[0]
+    if kind in ('l2n', 'l1n', 'l1l2n'):
+        l1, l2 = parse_regularizer(kind[:-1] + reg[len(kind):])
+        return l1, l2, True
+    # [AGENT EDIT END]
     ops = reg.split(':')[1:]
     p, p2 = 0.001, 0.001
     if len(ops) >= 2:

@@ -70,12 +70,16 @@ class NemsTorchLayer(torch.nn.Module):
         """Weight penalty + `extra_loss`, or None if there isn't any."""
         terms = []
         if self.regularizer is not None:
-            l1, l2 = self.regularizer
+            # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: optional 3rd element: normalize by output channels (l2n/l1n/l1l2n) | date: 2026-12-21]
+            l1, l2 = self.regularizer[:2]
+            normalized = len(self.regularizer) > 2 and self.regularizer[2]
             for p in self.parameters(recurse=False):
+                n = p.shape[-1] if (normalized and p.ndim > 0) else 1
                 if l1:
-                    terms.append(l1 * p.abs().sum())
+                    terms.append(l1 * p.abs().sum() / n)
                 if l2:
-                    terms.append(l2 * p.square().sum())
+                    terms.append(l2 * p.square().sum() / n)
+            # [AGENT EDIT END]
         extra = self.extra_loss()
         if extra is not None:
             terms.append(extra)
