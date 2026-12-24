@@ -397,6 +397,81 @@ class Conv2d(Layer):
                     return pooled_tensor
 
         return Conv2dTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        F = torch.nn.functional
+        stride = tuple(self.stride[1:3])
+        pad_type, pool_type = self.pad_type, self.pool_type
+        n_time, n_freq = self.shape[:2]
+
+        # Same padding rules as `pad`.
+        t_pad = [n_time // 2, n_time - n_time // 2 - 1]
+        f_pad = [n_freq // 2, n_freq - n_freq // 2 - 1]
+        if self.pad_axes == 'x':
+            t_pad = [0, 0]
+        elif self.pad_axes == 'y':
+            f_pad = [0, 0]
+        elif self.pad_axes == 'both+y_causal':
+            t_pad = [n_time - 1, 0]
+
+        def pad(x):
+            # x: (batch, channels, time, freq)
+            if pad_type == 'None':
+                return x
+            padding = (*f_pad, *t_pad)
+            if pad_type == 'reflect':
+                return F.pad(x, padding, mode='reflect')
+            if pad_type == 'symmetric':
+                for dim, (pre, post) in ((2, t_pad), (3, f_pad)):
+                    n = x.shape[dim]
+                    x = torch.cat([x.narrow(dim, 0, pre).flip(dim), x,
+                                   x.narrow(dim, n - post, post).flip(dim)], dim=dim)
+                return x
+            # 'max' and 'min' use zeros, as for TF.
+            return F.pad(x, padding)
+
+        def pool(x):
+            # x: (batch, time, freq, filters)
+            if pool_type == 'MAX':
+                return x.amax(dim=-1)
+            elif pool_type == 'MIN':
+                return x.amin(dim=-1)
+            elif pool_type == 'PROD':
+                return x.prod(dim=-1)
+            elif pool_type == 'STD':
+                return x.std(dim=-1, unbiased=False)
+            elif pool_type == 'SUM':
+                return x.sum(dim=-1)
+            elif pool_type == 'STACK':
+                return x[..., 0] if x.shape[-1] == 1 else x
+            elif pool_type == 'CAT':
+                return x.transpose(2, 3).flatten(2)
+            elif pool_type == 'NONE':
+                return x
+            return x.mean(dim=-1)
+
+        class Conv2dTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                x = inputs[..., None] if inputs.ndim == 3 else inputs
+                c = self.coefficients
+                if c.ndim == 2:
+                    c = c[..., None]
+                if c.ndim == 3:
+                    c = c[:, :, None]            # (time, freq, channels, filters)
+                n_channels = max(x.shape[-1], c.shape[2])
+                x = x.expand(-1, -1, -1, n_channels).permute(0, 3, 1, 2)
+                # Flip time only: convolution in time, correlation in frequency.
+                kernel = c.expand(-1, -1, n_channels, -1).flip(0).permute(3, 2, 0, 1)
+                out = F.conv2d(pad(x), kernel, stride=stride)
+                return pool(out.permute(0, 2, 3, 1))
+
+        return Conv2dTorch(self, **kwargs)
+    # [AGENT EDIT END]
     
     def as_tf_convolution(self):
         '''Return a function that applies tf.nn.conv2d (cross-correlation with

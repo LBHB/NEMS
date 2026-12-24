@@ -25,10 +25,12 @@ conda create -n nems python=3.12 ipython && conda activate nems
 |---|---|
 | CPU only (scipy backend) | `pip install -e NEMS[dev]` |
 | TensorFlow + GPU (Linux) | `pip install -e NEMS[dev,tf]` |
+| PyTorch (GPU on Linux) | `pip install -e NEMS[dev,torch]` |
 
 `[tf]` installs `tensorflow[and-cuda]`, which pulls CUDA and cuDNN in as pip wheels
 (`nvidia-*-cu12`). No system CUDA toolkit is needed, only a recent NVIDIA driver (`nvidia-smi`).
-TensorFlow is optional. NEMS imports it only when `backend='tf'` is used.
+TensorFlow is optional. NEMS imports it only when `backend='tf'` is used. The same goes for PyTorch
+and `backend='torch'`.
 
 ## 3. Verify
 
