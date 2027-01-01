@@ -256,7 +256,9 @@ class TensorFlowBackend(Backend):
              epochs=1000, learning_rate=0.001, early_stopping_delay=100,
              early_stopping_patience=150, early_stopping_tolerance=5e-4,
              validation_split=0.0, validation_data=None, shuffle=False, verbose=1, grad_clipnorm=1.0,
-             fit_algorithm=None,
+             fit_algorithm=None, jacobian_l1=0, jacobian_frob=0,
+             jacobian_rel=0, jacobian_nproj=1, jacobian_percell=0,
+             jacobian_target=0, spectral_cap=0,
              **kwargs):
         """Optimize `TensorFlowBackend.nems_model` using Adam SGD.
 
@@ -448,6 +450,29 @@ class TensorFlowBackend(Backend):
         optimizer = keras.optimizers.Adam(learning_rate=learning_rate, clipnorm=grad_clipnorm)
         model_ref = self.model
 
+        # [AGENT EDIT START | agent: claude | user: wingertj | reason: T-C10u spectral
+        # normalisation — cap the largest singular value of every 2D-reshapable weight
+        # kernel by PROJECTING after each optimiser step (Miyato-style constraint rather
+        # than a penalty). The layer constraint hook is hardcoded to Bounds, so the
+        # projection is applied here in the custom loop. | date: 2026-09-12]
+        _sncap = float(spectral_cap or 0)
+        _snvars = []
+        if _sncap > 0:
+            for v in model_ref.trainable_variables:
+                if 'coefficient' in v.name and len(v.shape) >= 2:
+                    _snvars.append(v)
+            log.info(f"Spectral normalisation ACTIVE: cap={_sncap:g} on "
+                     f"{len(_snvars)} weight kernels (post-step projection)")
+
+        @tf.function
+        def _project_spectral():
+            for v in _snvars:
+                w = tf.reshape(v, [tf.shape(v)[0], -1])
+                sigma = tf.norm(w, ord=2, axis=[-2, -1])
+                scale = tf.minimum(1.0, _sncap / (sigma + 1e-12))
+                v.assign(v * scale)
+        # [AGENT EDIT END]
+
         if (fit_algorithm is None):  # None, default fit is custom loop
             
             log.info("Using custom loop fitter")
@@ -460,9 +485,9 @@ class TensorFlowBackend(Backend):
                     preds = model_ref(batch_x, training=True)
                     if isinstance(preds, (list, tuple)):
                         preds = preds[-1]
-                    loss = tf.reduce_mean(cost_function(batch_y, preds))  # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: py3.12+ upgrade -- reduce to a 0-d loss so float(_train_step/_val_step(...)) works on numpy >= 2.5 for costs returning shape (1,); unchanged for scalar costs | date: 2026-10-19]
-                    if model_ref.losses:
-                        loss += tf.add_n(model_ref.losses)
+                    task = tf.reduce_mean(cost_function(batch_y, preds))  # 0-d task loss (lab change for py3.12+), kept separate from the penalty term
+                    reg = tf.add_n(model_ref.losses) if model_ref.losses else tf.zeros_like(task)
+                    loss = task + reg
                 grads = tape.gradient(loss, model_ref.trainable_variables)
                 # Filter None gradients (variables not in the loss graph) so the
                 # Adam step counter is not wasted on no-op updates, matching the
@@ -470,7 +495,104 @@ class TensorFlowBackend(Backend):
                 grads_and_vars = [(g, v) for g, v in zip(grads, model_ref.trainable_variables)
                                   if g is not None]
                 optimizer.apply_gradients(grads_and_vars)
-                return loss
+                return loss, task, reg
+
+            # [AGENT EDIT START | agent: claude | user: wingertj | reason: T-C10g (2026-09-09) — optional L1 penalty on the input Jacobian (contractive-regularizer family; the L1 variant enforces SPARSE input sensitivities, i.e. sparse dSTRFs). Estimated per step with a Hutchinson-style Rademacher projection over the output tensor (one extra backprop instead of a full per-output Jacobian; unbiased sparsity pressure on all partials in expectation). Selected ONLY when fitter_options['jacobian_l1'] > 0 — the default _train_step above is untouched. Penalty applies to training loss only (validation/early stopping track task + weight-reg loss, matching model.losses handling of the prefit). | date: 2026-09-09]
+            jl1 = float(jacobian_l1 or 0)
+            jfr = float(jacobian_frob or 0)
+            jrel = float(jacobian_rel or 0)          # target penalty:loss ratio
+            nproj = max(1, int(jacobian_nproj or 1))  # Hutchinson projections/step
+            npc = int(jacobian_percell or 0)          # >0 => per-cell separable
+            jtgt = float(jacobian_target or 0)        # >0 => TWO-SIDED (||J||-c)^2
+
+            @tf.function
+            def _train_step_jac(batch_x, batch_y):
+                x_watch = list(batch_x.values()) if isinstance(batch_x, dict) else [batch_x]
+                with tf.GradientTape() as tape:
+                    with tf.GradientTape(watch_accessed_variables=False,
+                                         persistent=(nproj > 1 or npc > 1)) as jtape:
+                        for xw in x_watch:
+                            jtape.watch(xw)
+                        preds = model_ref(batch_x, training=True)
+                        if isinstance(preds, (list, tuple)):
+                            preds = preds[-1]
+                        projs = []
+                        if npc > 0:
+                            # PER-CELL SEPARABLE: restrict each projection to ONE
+                            # randomly chosen cell (one-hot over the last axis),
+                            # keeping the same Rademacher treatment over time. The
+                            # L1 of that gradient is |J_c|_1 for that cell, so the
+                            # step average is an unbiased estimate of the MEAN
+                            # per-cell L1 — cells contribute independently instead
+                            # of being pooled into an ell_{2,1} group norm.
+                            ncell = tf.shape(preds)[-1]
+                            for _ in range(npc):
+                                c = tf.random.uniform([], maxval=ncell, dtype=tf.int32)
+                                mask = tf.one_hot(c, ncell, dtype=preds.dtype)
+                                sgn = tf.sign(tf.random.uniform(tf.shape(preds), -1.0, 1.0))
+                                projs.append(tf.reduce_sum(preds * sgn * mask))
+                        else:
+                            for _ in range(nproj):
+                                eps = tf.sign(tf.random.uniform(tf.shape(preds), -1.0, 1.0))
+                                projs.append(tf.reduce_sum(preds * eps))
+                    jacs = []
+                    for pr in projs:
+                        jacs.extend([j for j in jtape.gradient(pr, x_watch)
+                                     if j is not None])
+                    if nproj > 1 or npc > 1:
+                        del jtape
+                    # jl : L1 of the projection  -> ell_{2,1} mixed norm (sparsity,
+                    #      has a zero-Jacobian attractor)
+                    # jf : SQUARED projection -> unbiased estimator of ||J||_F^2
+                    #      (Hoffman et al. 2020; smooth, shrinks without zeroing)
+                    if jfr > 0 or (jrel > 0 and jl1 == 0):
+                        jpen = tf.add_n([tf.reduce_mean(tf.square(j))
+                                         for j in jacs]) / max(nproj, npc)
+                        coef = jfr
+                    else:
+                        jpen = tf.add_n([tf.reduce_mean(tf.abs(j))
+                                         for j in jacs]) / max(nproj, npc)
+                        coef = jl1
+                    if jtgt > 0:
+                        # two-sided: drive the norm TOWARD c, not toward 0, so the
+                        # model cannot buy a low penalty by going locally constant
+                        jpen = tf.square(jpen - jtgt)
+                    task = tf.reduce_mean(cost_function(batch_y, preds))  # 0-d task loss, as in _train_step
+                    if jrel > 0:
+                        # SELF-CALIBRATING: hold the penalty at a fixed fraction
+                        # of the CURRENT task loss. coef is detached, so the
+                        # gradient still flows through jpen, but the penalty's
+                        # contribution is jrel*task by construction — making the
+                        # hyperparameter scale-free (no dependence on cell count,
+                        # gradient magnitude, or the projection's scale).
+                        coef = jrel * tf.stop_gradient(task / (jpen + 1e-12))
+                    loss = task + coef * jpen
+                    reg = tf.add_n(model_ref.losses) if model_ref.losses else tf.zeros_like(task)
+                    loss = loss + reg
+                grads = tape.gradient(loss, model_ref.trainable_variables)
+                grads_and_vars = [(g, v) for g, v in zip(grads, model_ref.trainable_variables)
+                                  if g is not None]
+                optimizer.apply_gradients(grads_and_vars)
+                # Return the TERMS as well as the total. The total objective is a
+                # different function for every regulariser, so totals are not
+                # comparable across variants; `task` is the SAME function of
+                # (prediction, data) in all of them and therefore is.
+                return loss, task, coef * jpen + reg
+
+            if jl1 > 0 or jfr > 0 or jrel > 0:
+                if jrel > 0:
+                    _d = (f"RELATIVE target={jrel:.3g} of task loss "
+                          f"({'squared/Frobenius' if jl1 == 0 else 'L1'} form)")
+                else:
+                    _d = ('FROBENIUS(sq) lambda=%.2e' % jfr if jfr > 0
+                          else 'L1 lambda=%.2e' % jl1)
+                if jtgt > 0:
+                    _d += f" TWO-SIDED target={jtgt:.3g}"
+                log.info(f"Jacobian penalty ACTIVE: {_d}, "
+                         f"{'PER-CELL(separable) k=%d' % npc if npc > 0 else 'n_proj=%d' % nproj} "
+                         "(Hutchinson projection; training loss only)")
+                _train_step = _train_step_jac
+            # [AGENT EDIT END]
 
             @tf.function
             def _val_step(batch_x, batch_y):
@@ -482,21 +604,38 @@ class TensorFlowBackend(Backend):
                     loss += tf.add_n(model_ref.losses)
                 return loss
 
+            # [AGENT EDIT START | agent: claude | user: wingertj | reason: T-C10v (Jereme 2026-09-12: "what would allow loss to be comparable?") — report the task term and the penalty term separately. The TOTAL objective is a different function per regulariser so totals cannot be compared across variants; the task term is the same function of (prediction, data) in all of them, so it can. Numerically inert for fitting: early stopping still monitors the total. | date: 2026-09-12]
             def _run_train_epoch():
                 total_loss = 0.0
+                total_task = 0.0
+                total_reg = 0.0
                 total_samples = 0
+
+                def _accum(bx, by, n):
+                    nonlocal total_loss, total_task, total_reg
+                    l, t, r = _train_step(bx, by)
+                    total_loss += float(l) * n
+                    total_task += float(t) * n
+                    total_reg += float(r) * n
+
                 if use_numpy_batching:
                     for bx, by in _numpy_batches(np_inputs, np_target, effective_bs, do_shuffle=shuffle):
                         #log.info(f"bx shape: {bx['input'].shape} by shape: {by.shape}")
                         n = by.shape[0]
-                        total_loss += float(_train_step(bx, by)) * n
+                        _accum(bx, by, n)
+                        if _sncap > 0:
+                            _project_spectral()
                         total_samples += n
                 else:
                     for bx, by in train_ds:
                         n = by.shape[0]
-                        total_loss += float(_train_step(bx, by)) * n
+                        _accum(bx, by, n)
+                        if _sncap > 0:
+                            _project_spectral()
                         total_samples += n
-                return total_loss / max(total_samples, 1)
+                d = max(total_samples, 1)
+                return total_loss / d, total_task / d, total_reg / d
+            # [AGENT EDIT END]
 
             def _run_val_epoch():
                 total_loss = 0.0
@@ -524,9 +663,11 @@ class TensorFlowBackend(Backend):
             patience_count = 0
             leading_zeros = int(np.log10(max(epochs, 1))) + 1
 
+            task_history = []
             for epoch in range(epochs):
-                loss_val = _run_train_epoch()
+                loss_val, task_val, reg_val = _run_train_epoch()
                 loss_history.append(loss_val)
+                task_history.append(task_val)
 
                 # Reshuffle indices for Sequence objects between epochs.
                 if not use_numpy_batching and hasattr(train_ds, 'on_epoch_end'):
@@ -545,7 +686,10 @@ class TensorFlowBackend(Backend):
                     last_time = time.time()
                     dsec = last_time - fit_start_time
                     info = f"Epoch {epoch:0>{leading_zeros}}/{epochs} T: {dsec:.2f} s"
-                    log.info(f'{info} - loss: {loss_val:.4e}{log_suffix}')
+                    # task = cost function alone (comparable across regularisers);
+                    # pen = weight reg + any Jacobian penalty (variant-specific).
+                    log.info(f'{info} - loss: {loss_val:.4e} - task: {task_val:.4e}'
+                             f' - pen: {reg_val:.4e}{log_suffix}')
                     # Log individual layer losses (e.g. HRTF regularization terms).
                     if model_ref.losses:
                         for metric in model_ref.metrics:
@@ -581,7 +725,7 @@ class TensorFlowBackend(Backend):
                 #     best_weights = self.model.get_weights()
 
 
-            hist_dict = {'loss': loss_history}
+            hist_dict = {'loss': loss_history, 'task_loss': task_history}
             if use_validation:
                 hist_dict['val_loss'] = val_loss_history
             history = SimpleNamespace(history=hist_dict)
