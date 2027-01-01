@@ -557,7 +557,7 @@ class TensorFlowBackend(Backend):
                         # two-sided: drive the norm TOWARD c, not toward 0, so the
                         # model cannot buy a low penalty by going locally constant
                         jpen = tf.square(jpen - jtgt)
-                    task = cost_function(batch_y, preds)
+                    task = tf.reduce_mean(cost_function(batch_y, preds))  # 0-d task loss, as in _train_step
                     if jrel > 0:
                         # SELF-CALIBRATING: hold the penalty at a fixed fraction
                         # of the CURRENT task loss. coef is detached, so the
