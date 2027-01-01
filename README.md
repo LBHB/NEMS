@@ -63,7 +63,13 @@ recent NVIDIA driver (check with `nvidia-smi`). The download is large and may ta
 pip install -e NEMS[dev,tf]
 ```
 
-The pip CUDA libraries are installed under `site-packages/nvidia/*/lib`, and TensorFlow does not always
+Or use PyTorch, which supports the same models and fitter options with `model.fit(..., backend='torch')`:
+
+```console
+pip install -e NEMS[dev,torch]
+```
+
+**TensorFlow only:** The pip CUDA libraries are installed under `site-packages/nvidia/*/lib`, and TensorFlow does not always
 find all of them. Some TF versions find none of them. TF 2.21 finds all of them except `libcusolver.so.11`, and one
 missing library is enough for TF to silently skip the GPU. To make the libraries visible, add them to
 `LD_LIBRARY_PATH` whenever the environment is activated. Run this once, inside the activated environment.

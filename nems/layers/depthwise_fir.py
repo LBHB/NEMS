@@ -148,4 +148,22 @@ class DepthwiseFIR(Layer):
                 return out[:, 0, :, :] + self.bias
 
         return DepthwiseFIRTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        kernel_size, channels = self.shape
+
+        class DepthwiseFIRTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                x = torch.nn.functional.pad(inputs.transpose(1, 2), (kernel_size - 1, 0))
+                kernel = self.coefficients.flip(0).T[:, None]
+                out = torch.nn.functional.conv1d(x, kernel, bias=self.bias, groups=channels)
+                return out.transpose(1, 2)
+
+        return DepthwiseFIRTorch(self, **kwargs)
+    # [AGENT EDIT END]
 # [AGENT EDIT END]

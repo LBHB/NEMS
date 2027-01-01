@@ -17,6 +17,33 @@ from .cost import pearson as pearsonR
 
 log = logging.getLogger(__name__)
 
+
+# [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: per-output normalized regularizer for l2n/l1n/l1l2n keywords | date: 2026-12-21]
+class OutputNormalizedRegularizer(regularizers.Regularizer):
+    """l1*sum|w| + l2*sum(w**2), divided by the size of w's last axis (output channels).
+
+    The tf cost is a mean over output units, while keras penalties sum over weights, so a plain
+    l2 penalty on a readout (wc.NxR) gets relatively stronger as R grows. Dividing by R makes the
+    per-unit penalty independent of how many units are fit. Scalar weights are not divided.
+    """
+    def __init__(self, l1=0.0, l2=0.0):
+        self.l1 = float(l1)
+        self.l2 = float(l2)
+
+    def __call__(self, x):
+        n = x.shape[-1] if len(x.shape) > 0 else 1
+        n = 1 if n is None else n
+        penalty = 0.0
+        if self.l1:
+            penalty += self.l1 * tf.reduce_sum(tf.abs(x))
+        if self.l2:
+            penalty += self.l2 * tf.reduce_sum(tf.square(x))
+        return penalty / n
+
+    def get_config(self):
+        return {'l1': self.l1, 'l2': self.l2}
+# [AGENT EDIT END]
+
 class TensorFlowBackend(Backend):
 
     def __init__(self, nems_model, data, verbose=1, eval_kwargs=None):
@@ -100,18 +127,38 @@ class TensorFlowBackend(Backend):
         for layer in self.nems_model.layers:
             if layer.regularizer is not None:
                 reg = layer.regularizer
-                reg_ops = reg.split(':')[1:]
-                p = 0.001
-                p2 = 0.001
-                if len(reg_ops)>=2:
-                    p=10 ** (-float(reg_ops[0].replace("d", ".")))
-                    p2=10 ** (-float(reg_ops[1].replace("d", ".")))
-                elif len(reg_ops)>=1:
-                    p=10 ** (-float(reg_ops[0].replace("d",".")))
-                elif len(reg)>2:
-                    p = 10 ** (-float(reg[2:].replace("d",".")))
-                    
-                if reg.startswith('l1l2'):
+                # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: per-output normalized regularizers (l2n/l1n/l1l2n): penalty divided by each weight's output-channel count (last axis), so readout regularization does not scale with the number of fitted units (cost is a mean over units, keras penalties are sums over weights) | date: 2026-12-21]
+                kind = reg.split(':')[0]
+                normalized = kind in ('l2n', 'l1n', 'l1l2n')
+                if normalized:
+                    kind = kind[:-1]
+                    reg_ops = reg.split(':')[1:]
+                    p = 0.001
+                    p2 = 0.001
+                    if len(reg_ops) >= 1:
+                        p = 10 ** (-float(reg_ops[0].replace("d", ".")))
+                    if len(reg_ops) >= 2:
+                        p2 = 10 ** (-float(reg_ops[1].replace("d", ".")))
+                    l1 = p if kind in ('l1', 'l1l2') else 0.0
+                    l2 = (p2 if kind == 'l1l2' else p) if kind in ('l2', 'l1l2') else 0.0
+                    tf_kwargs = {'regularizer': OutputNormalizedRegularizer(l1=l1, l2=l2)}
+                    log.info(f"Applying regularizer {reg} (l1={l1}, l2={l2}, / output channels) to {layer.name}")
+                # [AGENT EDIT END]
+                else:
+                    reg_ops = reg.split(':')[1:]
+                    p = 0.001
+                    p2 = 0.001
+                    if len(reg_ops)>=2:
+                        p=10 ** (-float(reg_ops[0].replace("d", ".")))
+                        p2=10 ** (-float(reg_ops[1].replace("d", ".")))
+                    elif len(reg_ops)>=1:
+                        p=10 ** (-float(reg_ops[0].replace("d",".")))
+                    elif len(reg)>2:
+                        p = 10 ** (-float(reg[2:].replace("d",".")))
+
+                if normalized:
+                    pass
+                elif reg.startswith('l1l2'):
                     tf_kwargs = {'regularizer': regularizers.l1_l2(l1=p,l2=p2)}
                     log.info(f"Applying regularizer {reg} (p={p}, p2={p2}) to {layer.name}")
                 elif reg.startswith('l2'):

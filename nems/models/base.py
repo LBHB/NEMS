@@ -1025,6 +1025,7 @@ class Model:
             Determines how the Model will be fit.
             If 'scipy' : Use `scipy.optimize.minimize(method='L-BFGS-B')`.
             If 'tf'    : Use TensorFlow. Also aliased as 'tensorflow'.
+            If 'torch' : Use PyTorch. Also aliased as 'pytorch'.
             TODO: any other options we want to support?
             See `nems.backends`.
         fitter_options : dict; optional.
@@ -1127,8 +1128,20 @@ class Model:
         # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: py3.12+ upgrade -- `~` on a bool is deprecated (removed in Python 3.16), and `~in_place | ...` was always truthy (~True == -2, ~False == -1), so the backend was rebuilt on every fit (bug). Fixed to the intended test: reuse the existing backend for in-place fits | date: 2026-10-19]
         backend_class = get_backend(name=backend)
         # [AGENT EDIT | agent: claude-opus-5-5 | user: svd | reason: in-place fits only reuse an existing backend of the requested kind (eg a scipy fit after a tf fit rebuilds); new backend_options still need in_place=False | date: 2026-10-19]
-        if (not in_place) or (new_model.backend is None) or \
-                not isinstance(new_model.backend, backend_class):
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: freeze_layers was accepted but never applied, so FL/prefit freezes were no-ops. Freeze the listed layers' parameters (indices into Model.layers) before the backend is built (tf/torch read Parameter.is_frozen at build time); restored after the fit | date: 2026-12-22]
+        _fit_frozen = []
+        if freeze_layers is not None and len(freeze_layers) > 0:
+            _layers = list(new_model.layers)
+            for i in freeze_layers:
+                layer = _layers[int(i)]
+                keys = [k for k, p in layer.parameters._dict.items() if not p.is_frozen]
+                if keys:
+                    layer.freeze_parameters(*keys)
+                    _fit_frozen.append((int(i), keys))
+            log.info(f'Freezing layers {[int(i) for i in freeze_layers]} for this fit')
+        # [AGENT EDIT END]
+        if (not in_place) or (new_model.backend is None) or bool(_fit_frozen) or \
+                not isinstance(new_model.backend, backend_class):   # [AGENT EDIT 2026-12-22] rebuild when freezing
             # Build backend model.
             backend_obj = backend_class(
                 new_model, data, verbose=verbose, eval_kwargs=eval_kwargs,
@@ -1143,7 +1156,12 @@ class Model:
             data, verbose=verbose, eval_kwargs=eval_kwargs, **fitter_options
             )
         new_model.results = fit_results
-
+        # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: undo the freeze_layers freeze (see above) so the returned model keeps its original frozen state | date: 2026-12-22]
+        if _fit_frozen:
+            _layers = list(new_model.layers)
+            for i, keys in _fit_frozen:
+                _layers[i].unfreeze_parameters(*keys)
+        # [AGENT EDIT END]
 
         if backend != 'scipy' and data.data_format == 'array':
             # test whether model predictions are numerically consistent between the numpy
@@ -1187,15 +1205,40 @@ class Model:
             import tensorflow as tf
             tf.keras.backend.clear_session()
             gc.collect()
+        # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+        elif (not in_place) and (not retain_backend) and backend in ('torch', 'pytorch'):
+            new_model.backend = None
+            gc.collect()
+        # [AGENT EDIT END]
 
         if progress_fun is not None:
             progress_fun()
 
         return new_model
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def _get_dstrf_backend_name(self, backend=None):
+        """Choose a backend for dSTRFs, which require autodiff ('tf' or 'torch').
+
+        If `backend` is None: keep using the current `dstrf_backend`, if any.
+        Otherwise use the backend the model was fit with. If that's unknown (or
+        SciPy), prefer 'tf' if it is installed.
+        """
+        from importlib.util import find_spec
+        if backend is not None:
+            return backend
+        for b in (self.dstrf_backend, self.results):
+            name = getattr(b, 'backend', type(b).__name__)
+            if name in ('TorchBackend', 'PyTorch') and find_spec('torch'):
+                return 'torch'
+            elif name in ('TensorFlowBackend', 'TensorFlow') and find_spec('tensorflow'):
+                return 'tf'
+        return 'tf' if find_spec('tensorflow') or not find_spec('torch') else 'torch'
+    # [AGENT EDIT END]
+
     # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
     def dstrf(self, stim, D=25, out_channels=None, t_indexes=None,
-              backend='tf', reset_backend=False, method='jacobian', backend_options=None,
+              backend=None, reset_backend=False, method='jacobian', backend_options=None,
               remove_nl=False, verbose=1, warmup=0, **eval_kwargs):
     # [AGENT EDIT END]
         """
@@ -1203,7 +1246,7 @@ class Model:
         :param D: memory of dSTRF (in time bins)
         :param out_channels: list of output channels to use to generate dSTRF
         :param t_indexes: time samples to use
-        :param backend: str, currently has to be 'tf'
+        :param backend: 'tf', 'torch' or None. None picks one, see `_get_dstrf_backend_name`
         :param reset_backend: if True, force new initialization of backend
         :param method: {'jacobian', 'delta'}
         :param backend_options: pass-through options for backend initialization
@@ -1234,6 +1277,11 @@ class Model:
         # [AGENT EDIT END]
 
         # Get Backend subclass if not running in place on the same backend
+        # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+        backend = self._get_dstrf_backend_name(backend)
+        if self.dstrf_backend is not None and not isinstance(self.dstrf_backend, get_backend(backend)):
+            reset_backend = True  # switching backends
+        # [AGENT EDIT END]
         if reset_backend | (self.dstrf_backend is None):
             # Initialize DataSet
             eval_kwargs['batch_size'] = None
@@ -1265,6 +1313,19 @@ class Model:
 
         # SVD 2024-03-10 - Vectorized out_channels loop. Duh. Unclear why this wasn't happening before!
         # [AGENT EDIT START | agent: claude-opus-5-5 | user: svd | reason: dstrf warmup: evaluate D+W bins of real history, keep the last D lags (stateful layers such as stp otherwise start each slice from an onset pad) | date: 2026-12-18]
+        # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+        if hasattr(self.dstrf_backend, 'get_jacobian_batch'):
+            # Several time points per backward pass (~2000 slices at once).
+            n = max(1, 2000 // max(1, len(out_channels)))
+            for i in range(0, len(t_indexes), n):
+                s = {key: np.stack([stim[key][(t - L + 1):(t + 1), :] for t in t_indexes[i:(i+n)]])
+                     for key in stim.keys()}
+                jacobian = self.dstrf_backend.get_jacobian_batch(s, out_channels)
+                for key, j in zip(self.dstrf_backend.model.input_names, jacobian):
+                    # (out, t_index, L, chan) -> (out, t_index, chan, D)
+                    dstrf[key][:, i:(i+n)] = np.swapaxes(j[:, :, -D:].numpy(), 2, 3)
+            return dstrf
+        # [AGENT EDIT END]
         for timeidx, time in enumerate(t_indexes):
             s = [stim[key][np.newaxis, (time - L + 1):(time+1), :].astype('float32') for key in stim.keys()]
             jacobian_matrix = self.dstrf_backend.get_jacobian(s, out_channels)
@@ -1290,7 +1351,7 @@ class Model:
         return dstrf
 
     def dstrf_multi(self, stim, D=25, out_channels=None, t_indexes=None,
-                   backend='tf', reset_backend=False, method='jacobian', backend_options=None,
+                   backend=None, reset_backend=False, method='jacobian', backend_options=None,
                    remove_nl=False, verbose=1, target_layer=None, **eval_kwargs):
         """
         Multi-input compatible dSTRF computation with intermediate layer analysis.
@@ -1299,7 +1360,7 @@ class Model:
         :param D: memory of dSTRF (in time bins)
         :param out_channels: list of output channels to use to generate dSTRF
         :param t_indexes: time samples to use
-        :param backend: str, currently has to be 'tf'
+        :param backend: 'tf', 'torch' or None. None picks one, see `_get_dstrf_backend_name`
         :param reset_backend: if True, force new initialization of backend
         :param method: {'jacobian', 'delta'}
         :param backend_options: pass-through options for backend initialization
@@ -1326,6 +1387,11 @@ class Model:
         input = {key: stim[key][np.newaxis, :D, :] for key in stim.keys()}
 
         # Get Backend subclass if not running in place on the same backend
+        # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+        backend = self._get_dstrf_backend_name(backend)
+        if self.dstrf_backend is not None and not isinstance(self.dstrf_backend, get_backend(backend)):
+            reset_backend = True  # switching backends
+        # [AGENT EDIT END]
         if reset_backend | (self.dstrf_backend is None):
             # Initialize DataSet
             eval_kwargs['batch_size'] = None

@@ -79,7 +79,7 @@ def get_model_fits(model, input, target, iterations=None, save_path=None,
         else:
             fitter_options['options'] = {}
         fitter_options['options']['maxiter'] = 1
-    elif backend == 'tf':
+    elif backend in ('tf', 'torch'):  # [AGENT EDIT | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
         iterations = fitter_options.get('epochs', iterations)
         fitter_options['epochs'] = 1
     else:
@@ -451,6 +451,21 @@ def compare_layer_eval(layer, *inputs):
     tf_out = tf_result.numpy()
 
     return numpy_out, tf_out
+
+
+# [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+def compare_layer_eval_torch(layer, *inputs):
+    """As `compare_layer_eval`, for PyTorch: returns (numpy_out, torch_out)."""
+    import torch
+
+    numpy_out = layer.evaluate(*[x.copy() for x in inputs])
+    torch_layer = layer.as_torch_layer().eval()
+    dtype = layer.parameters.dtype
+    with torch.no_grad():
+        torch_out = torch_layer(*[torch.from_numpy(x[np.newaxis].astype(dtype)) for x in inputs])
+
+    return numpy_out, torch_out.numpy()
+# [AGENT EDIT END]
 
 
 def generate_random_input(shape=(100,2), low=0, high=1):

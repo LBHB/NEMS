@@ -523,6 +523,105 @@ class FiniteImpulseResponse(Layer):
 
         return FiniteImpulseResponseTF(self, new_values=new_values, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        if 'coefficients' not in self.parameters.keys():
+            raise NotImplementedError(f'{type(self).__name__} has no PyTorch implementation.')
+        convolve = self._define_torch_convolution(torch)
+        finish = self._define_torch_output(torch)
+
+        class FiniteImpulseResponseTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                return finish(convolve(inputs, self.coefficients), inputs)
+
+        return FiniteImpulseResponseTorch(self, **kwargs)
+
+
+    def _define_torch_convolution(self, torch):
+        """Internal for `as_torch_layer`. Batched version of `_apply_fir`.
+
+        Returns
+        -------
+        convolve : function (inputs, coefficients) -> (batch, time, outputs)
+            Coefficients have the same shape and order as in NEMS.
+        """
+        F = torch.nn.functional
+        include_anticausal = self.include_anticausal
+
+        def convolve(inputs, coefficients):
+            if coefficients.ndim == 2:
+                coefficients = coefficients[..., None]
+            if coefficients.ndim > 3 or inputs.ndim > 4:
+                raise NotImplementedError("FIR torch implementation only works for 2D data.")
+            n_time, rank, n_filters = coefficients.shape
+
+            # Match inputs (batch, time, rank, outputs) to coefficients, using
+            # the same rules as `_broadcast`.
+            if inputs.ndim == 3:
+                inputs = inputs.unsqueeze(2 if inputs.shape[2] == n_filters else 3)
+            n_outputs = max(inputs.shape[-1], n_filters)
+            inputs = inputs.expand(-1, -1, rank, n_outputs)
+            coefficients = coefficients.expand(-1, -1, n_outputs)
+
+            # One group of `rank` channels per output.
+            x = inputs.permute(0, 3, 2, 1).flatten(1, 2)   # (batch, outputs*rank, time)
+            # conv1d is a cross-correlation, so flip time.
+            kernel = coefficients.flip(0).permute(2, 1, 0)  # (outputs, rank, time)
+            pre, post = n_time - 1, 0
+            if include_anticausal:
+                pre = n_time // 2 - 1
+                post = n_time - pre - 1
+            y = F.conv1d(F.pad(x, (pre, post)), kernel, groups=n_outputs)
+            return y.transpose(1, 2)
+
+        return convolve
+
+    def _define_torch_output(self, torch):
+        """Internal for `as_torch_layer`. Steps after convolution: skip
+        connection, activation, pooling. See `_apply_skip` and `_pool_time`.
+
+        Returns
+        -------
+        finish : function (output, layer inputs) -> output
+        """
+        stride, pool_mode = self.stride, self.pool_mode
+        skip_alpha, alpha = self.skip_alpha, float(self.alpha)
+        activation = self.activation
+
+        def apply_skip(out, inputs):
+            if inputs.ndim > out.ndim:
+                inputs = inputs.sum(dim=tuple(range(2, inputs.ndim - 1)))
+            n_in, n_out = inputs.shape[-1], out.shape[-1]
+            if n_in < n_out:
+                inputs = torch.nn.functional.pad(inputs, (0, n_out - n_in))
+            return out + inputs[..., :n_out] * alpha
+
+        def pool(x):
+            if pool_mode == 'decimate':
+                return x[:, ::stride]
+            n_full = (x.shape[1] // stride) * stride
+            out = x[:, :n_full].unflatten(1, (-1, stride)).mean(dim=2) if n_full else x[:, :0]
+            if n_full < x.shape[1]:
+                # Average last block over just the samples it has.
+                out = torch.cat([out, x[:, n_full:].mean(dim=1, keepdim=True)], dim=1)
+            return out
+
+        def finish(out, inputs):
+            if skip_alpha < 0:
+                out = apply_skip(out, inputs)
+            if activation == 'relu':
+                out = torch.relu(out)
+            if skip_alpha > 0:
+                out = apply_skip(out, inputs)
+            return pool(out) if stride > 1 else out
+
+        return finish
+    # [AGENT EDIT END]
+
 
     def _define_tf_broadcasting(self, tf, input_shape, new_c):
         """Internal for `as_tensorflow_layer`.
@@ -1218,6 +1317,29 @@ class STRF(FiniteImpulseResponse):
                 return pool(out)
 
         return STRFTF(self, new_values=new_values, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        full_rank = self.wshape is None
+        fir_length = self.fshape[0]
+        convolve = self._define_torch_convolution(torch)
+        finish = self._define_torch_output(torch)
+
+        class STRFTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                x = inputs
+                if not full_rank:
+                    x = torch.tensordot(inputs, self.wcoefficients, dims=([2], [0]))
+                if full_rank or fir_length > 1:
+                    x = convolve(x, self.coefficients)
+                return finish(x + self.shift, inputs)
+
+        return STRFTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 

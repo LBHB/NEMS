@@ -299,18 +299,18 @@ def stateful_erb_filterbank(wave, coefs, zi=None):
     coefs : np.ndarray.
         Gammatone filter coefficients returned by `make_erb_filters`,
         with shape (`num_freqs`, 10).
-    zi : list or np.ndarray; optional.
-        Initial filter states, one 4-tuple per channel, as returned by a
-        previous call's `zf`. Defaults to zero initial state (the state
-        needed for the first chunk).
+    zi : np.ndarray; optional.
+        Initial filter states, as returned by a previous call's `zf`. Defaults
+        to zero initial state (the state needed for the first chunk).
 
     Returns
     -------
     output : np.ndarray
         Filter outputs, with shape (T, `num_freqs`) (matches `erb_filterbank`).
-    zf : np.ndarray, dtype=object
-        Final filter states, one 4-tuple per channel. Pass back in as `zi`
-        to continue filtering the next chunk.
+    zf : np.ndarray
+        Final filter states, with shape (`num_freqs`, 4, 2): four cascaded
+        sections per channel. Pass back in as `zi` to continue filtering the
+        next chunk.
 
     """
     n_channels = coefs.shape[0]
@@ -341,7 +341,8 @@ def stateful_erb_filterbank(wave, coefs, zi=None):
         output[idx, :] = y4 / gain[idx]
         zf.append((z1, z2, z3, z4))
 
-    zf = np.array(zf, dtype=object)
+    # [AGENT EDIT | agent: claude-opus-5-6 | user: svd | reason: scipy 1.18 lfilter refuses object arrays as zi | date: 2026-12-31]
+    zf = np.array(zf, dtype=float)
 
     return output.T, zf  # Transpose to conform w/ NEMS data format
 # [AGENT EDIT END]

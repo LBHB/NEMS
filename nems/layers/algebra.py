@@ -69,6 +69,21 @@ class SwapDims(Layer):
 
         return SwapDimsTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        dim1, dim2 = int(self.dim1) + 1, int(self.dim2) + 1
+
+        class SwapDimsTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                return inputs.transpose(dim1, dim2)
+
+        return SwapDimsTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
     @property
     def plot_options(self):
         """Add legend at right of plot, with default formatting.
@@ -175,6 +190,26 @@ class ConcatSkip(WeightChannels):
 
         return ConcatSkipTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        axis = self.axis + 1
+        stepsize = int(self.shape[1] / (len(self.input) - 1))
+
+        class ConcatSkipTorch(NemsTorchLayer):
+            def forward(self, first, *others):
+                projected = [
+                    torch.tensordot(x, self.coefficients[:x.shape[2], i*stepsize:(i+1)*stepsize],
+                                    dims=([2], [0]))
+                    for i, x in enumerate(others)]
+                return torch.cat([first] + projected, dim=axis)
+
+        return ConcatSkipTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 class ConcatSignals(Layer):
 
@@ -243,6 +278,24 @@ class ConcatSignals(Layer):
 
         return ConcatSignalsTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        axis = self.axis + 1
+        compute_sum = self.compute_sum
+
+        class ConcatSignalsTorch(NemsTorchLayer):
+            def forward(self, first, *others):
+                if compute_sum:
+                    others = [x.sum(dim=axis, keepdim=True) for x in others]
+                return torch.cat([first, *others], dim=axis)
+
+        return ConcatSignalsTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 class MultiplySignals(Layer):
 
@@ -290,6 +343,19 @@ class MultiplySignals(Layer):
                 return tf.math.multiply(inputs[0], inputs[1])
 
         return MultiplySignalsTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        class MultiplySignalsTorch(NemsTorchLayer):
+            def forward(self, input1, input2):
+                return input1 * input2
+
+        return MultiplySignalsTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class ApplyHRTF(Layer):
@@ -371,6 +437,24 @@ class ApplyHRTF(Layer):
 
         return ApplyHRTFTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        class ApplyHRTFTorch(NemsTorchLayer):
+            def forward(self, hrtf, stim):
+                if hrtf.shape[-2] == 2:
+                    hrtf = torch.cat([hrtf[..., 0, :], hrtf[..., 1, :]], dim=-2)
+                x = hrtf * stim[..., None]
+                m = x.shape[-2] // 2
+                x = x[..., :m, :] + x[..., m:, :]
+                return x.transpose(-1, -2).flatten(2)
+
+        return ApplyHRTFTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
 
 class MultiplyByExp(Layer):
 
@@ -399,6 +483,19 @@ class MultiplyByExp(Layer):
                 return tf.math.multiply(inputs[0], tf.math.exp(inputs[1]))
 
         return MultiplyByExpTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        class MultiplyByExpTorch(NemsTorchLayer):
+            def forward(self, input1, input2):
+                return input1 * torch.exp(input2)
+
+        return MultiplyByExpTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class ApplyHRTFGainLayer(Layer):
@@ -612,3 +709,24 @@ class ApplyHRTFGainLayer(Layer):
                 return binaural_output
 
         return ApplyHRTFGainLayerTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        n_freqs, n_sources = self.freq_bins, self.num_sources
+
+        class ApplyHRTFGainLayerTorch(NemsTorchLayer):
+            def forward(self, hrtf_gains, distance_gains, stim):
+                # hrtf_gains: (batch, time, sources * ears * freqs)
+                # distance_gains: (batch, time, sources, ears)
+                # stim: (batch, time, sources * freqs)
+                gains = hrtf_gains.unflatten(2, (n_sources, 2, n_freqs)) + distance_gains[..., None]
+                power = stim.unflatten(2, (n_sources, 1, n_freqs)).square() * 10 ** (gains / 10)
+                rms = torch.sqrt(power.sum(dim=2) + 1e-12)     # (batch, time, ears, freqs)
+                return torch.cat([rms[:, :, 1], rms[:, :, 0]], dim=-1)  # right, left
+
+        return ApplyHRTFGainLayerTorch(self, **kwargs)
+    # [AGENT EDIT END]

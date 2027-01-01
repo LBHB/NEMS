@@ -224,6 +224,25 @@ class WeightChannels(Layer):
 
         return WeightChannelsTF(self, **kwargs)
 
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        norm_coefficients = self.norm_coefficients
+
+        class WeightChannelsTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                c = self.coefficients
+                if norm_coefficients:
+                    s = c.square().mean().sqrt()
+                    c = c / torch.where(s > 0, s, torch.ones_like(s))
+                return torch.tensordot(inputs, c, dims=([2], [0]))
+
+        return WeightChannelsTorch(self, **kwargs)
+    # [AGENT EDIT END]
+
     @property
     def plot_kwargs(self):
         """Add incremented labels to each output channel for plot legend.
@@ -331,6 +350,25 @@ class WeightChannelsMulti(WeightChannels):
                 return out
 
         return WeightChannelsMultiTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        class WeightChannelsMultiTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                n = self.coefficients.shape[0]
+                if inputs.shape[-1] > n:
+                    # Channels of all banks are stacked, apply same weights to each.
+                    inputs = inputs.reshape(*inputs.shape[:2], -1, n).transpose(-2, -1)
+                out = torch.matmul(torch.movedim(inputs, (1, 2), (-2, -1)),
+                                   torch.movedim(self.coefficients, (0, 1), (-2, -1)))
+                return torch.movedim(out, (-2, -1), (1, 2))
+
+        return WeightChannelsMultiTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class WeightChannelsGaussian(WeightChannels):
@@ -448,6 +486,36 @@ class WeightChannelsGaussian(WeightChannels):
 
         return WeightChannelsGaussianTF(self, new_values=new_values,
                                         new_bounds=new_bounds, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        # Fit sd*10, as for TF, so that Adam takes the same relative steps.
+        sd_lower, sd_upper = self.parameters['sd'].bounds
+        new_values = {'sd': self.parameters['sd'].values * 10}
+        new_bounds = {'sd': (sd_lower*10, sd_upper*10)}
+        n_channels = self.shape[0]
+
+        class WeightChannelsGaussianTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                x = torch.arange(n_channels, dtype=inputs.dtype, device=inputs.device) / n_channels
+                kernel = torch.exp(-0.5 * ((x - self.mean[..., None]) / (self.sd[..., None] / 10)).square())
+                norm = kernel.sum(dim=-1, keepdim=True)
+                # Same as numpy if all weights underflow to 0 (would be NaN).
+                kernel = kernel / torch.where(norm == 0, torch.ones_like(norm), norm)
+                return torch.tensordot(inputs, torch.movedim(kernel, -1, 0), dims=([2], [0]))
+
+            def weights_to_values(self):
+                values = self.parameter_values
+                values['sd'] = values['sd'] / 10  # Undo scaling.
+                return values
+
+        return WeightChannelsGaussianTorch(self, new_values=new_values,
+                                           new_bounds=new_bounds, **kwargs)
+    # [AGENT EDIT END]
 
     
 class WeightChannelsMultiGaussian(WeightChannels):
@@ -581,6 +649,27 @@ class WeightChannelsMultiGaussian(WeightChannels):
                 return out
 
         return WeightChannelsMultiGaussianTF(self, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        n_channels = self.shape[0]
+
+        class WeightChannelsMultiGaussianTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                # Coefficients and normalization match numpy `coefficients`.
+                x = torch.arange(n_channels, dtype=inputs.dtype, device=inputs.device) / n_channels
+                kernel = torch.exp(-0.5 * ((x - self.mean[..., None]) / self.sd[..., None]).square())
+                kernel = torch.movedim(kernel, -1, 0)  # (channels, rank, banks)
+                norm = kernel.sum(dim=-1, keepdim=True)
+                kernel = kernel / torch.where(norm == 0, torch.ones_like(norm), norm)
+                return torch.einsum('btcn,crn->btrn', inputs, kernel)
+
+        return WeightChannelsMultiGaussianTorch(self, **kwargs)
+    # [AGENT EDIT END]
 
 
 class WeightGaussianExpand(Layer):
@@ -742,6 +831,35 @@ class WeightGaussianExpand(Layer):
 
         return WeightGaussianExpandTF(self, new_values=new_values,
                                         new_bounds=new_bounds, **kwargs)
+
+    # [AGENT EDIT START | agent: claude-opus-5-6 | user: svd | reason: PyTorch backend | date: 2026-12-21]
+    def as_torch_layer(self, **kwargs):
+        """Return an equivalent `NemsTorchLayer`. See `Layer.as_torch_layer`."""
+        import torch
+        from nems.backends.torch import NemsTorchLayer
+
+        # Fit sd*10, as for TF.
+        sd_lower, sd_upper = self.parameters['sd'].bounds
+        new_values = {'sd': self.parameters['sd'].values * 10}
+        new_bounds = {'sd': (sd_lower*10, sd_upper*10)}
+        n_outputs = self.shape[1]
+
+        class WeightGaussianExpandTorch(NemsTorchLayer):
+            def forward(self, inputs):
+                x = torch.arange(n_outputs, dtype=inputs.dtype, device=inputs.device) / n_outputs
+                kernel = torch.exp(-0.5 * ((x - self.mean[..., None]) / (self.sd[..., None] / 10)).square())
+                norm = kernel.sum(dim=-1, keepdim=True)
+                kernel = self.amp[..., None] * kernel / torch.where(norm == 0, torch.ones_like(norm), norm)
+                return torch.tensordot(inputs, torch.movedim(kernel, -1, 1), dims=([2], [0]))
+
+            def weights_to_values(self):
+                values = self.parameter_values
+                values['sd'] = values['sd'] / 10  # Undo scaling.
+                return values
+
+        return WeightGaussianExpandTorch(self, new_values=new_values,
+                                         new_bounds=new_bounds, **kwargs)
+    # [AGENT EDIT END]
 
     def from_keyword(keyword):
         # TODO
